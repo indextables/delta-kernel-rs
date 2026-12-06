@@ -1,0 +1,505 @@
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use rstest::rstest;
+use url::Url;
+
+use super::*;
+use crate::engine::DelegatingEngine;
+use crate::engine::sync::SyncEngine;
+use crate::object_store::memory::InMemory;
+use crate::object_store::path::Path as ObjectPath;
+use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
+use crate::{FileSlice, KernelResultIterator, StorageHandler};
+
+/// The storage requests discovery made, by kind.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Requests {
+    lists: Vec<String>,
+    probes: Vec<String>,
+    reads: Vec<String>,
+}
+
+struct RecordingStorage {
+    inner: Arc<dyn StorageHandler>,
+    requests: Arc<Mutex<Requests>>,
+}
+
+impl StorageHandler for RecordingStorage {
+    fn list_from(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.inner.list_from(path, end)
+    }
+
+    fn list_from_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.requests.lock().unwrap().lists.push(name(path));
+        self.inner.list_from_shallow(path, end)
+    }
+
+    fn read_files(
+        &self,
+        files: Vec<FileSlice>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+        let mut requests = self.requests.lock().unwrap();
+        requests
+            .reads
+            .extend(files.iter().map(|(url, _)| name(url)));
+        self.inner.read_files(files)
+    }
+
+    fn probe(&self, path: &Url) -> KernelResult<Option<FileMeta>> {
+        self.requests.lock().unwrap().probes.push(name(path));
+        self.inner.probe(path)
+    }
+
+    fn copy_atomic(&self, _src: &Url, _dest: &Url) -> KernelResult<()> {
+        panic!("discovery never copies");
+    }
+
+    fn put(&self, _path: &Url, _data: Bytes, _overwrite: bool) -> KernelResult<()> {
+        panic!("discovery never writes");
+    }
+
+    fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+        self.inner.head(path)
+    }
+
+    fn delete(&self, _path: &Url) -> KernelResult<()> {
+        panic!("discovery never deletes");
+    }
+}
+
+fn name(url: &Url) -> String {
+    url.path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or_default()
+        .to_string()
+}
+
+struct Table {
+    store: Arc<DynObjectStore>,
+    root: TableRoot,
+}
+
+impl Table {
+    fn new() -> Self {
+        Self {
+            store: Arc::new(InMemory::new()),
+            root: TableRoot::caller_validated(Url::parse("memory:///table/").unwrap()).unwrap(),
+        }
+    }
+
+    fn put(&self, name: &str, body: &str) -> &Self {
+        let path = ObjectPath::from(format!("table/_delta_log/{name}"));
+        futures::executor::block_on(self.store.put(&path, Bytes::from(body.to_string()).into()))
+            .unwrap();
+        self
+    }
+
+    fn commits(&self, versions: impl IntoIterator<Item = Version>) -> &Self {
+        for version in versions {
+            self.put(
+                &format!("{version:020}.json"),
+                &"x".repeat(10 + version as usize),
+            );
+        }
+        self
+    }
+
+    fn checkpoint(&self, version: Version) -> &Self {
+        self.put(&format!("{version:020}.checkpoint.parquet"), "checkpoint")
+    }
+
+    fn hint(&self, version: Version) -> &Self {
+        self.put(
+            "_last_checkpoint",
+            &format!(r#"{{"version":{version},"size":1}}"#),
+        )
+    }
+
+    fn engine(&self) -> (Arc<dyn Engine>, Arc<Mutex<Requests>>) {
+        let inner = Arc::new(SyncEngine::new_with_store(self.store.clone()));
+        let requests = Arc::new(Mutex::new(Requests::default()));
+        let storage = RecordingStorage {
+            inner: inner.storage_handler(),
+            requests: requests.clone(),
+        };
+        let engine = DelegatingEngine::new(inner).with_storage_handler(Arc::new(storage));
+        (Arc::new(engine), requests)
+    }
+
+    fn discovery(&self) -> LogDiscovery {
+        LogDiscovery::new(self.root.clone())
+    }
+}
+
+fn versions(files: &[LogFile]) -> Vec<Version> {
+    files.iter().map(LogFile::version).collect()
+}
+
+fn probe(after: Version, stop: ProbeStop) -> CommitDiscovery {
+    CommitDiscovery::ProbeByName { after, stop }
+}
+
+// === Listing ===
+
+#[test]
+fn listing_starts_at_the_hinted_checkpoint() {
+    let table = Table::new();
+    table.commits(0..=5).checkpoint(3).hint(3);
+    let (engine, requests) = table.engine();
+
+    let found = table.discovery().run(engine.as_ref()).unwrap();
+
+    assert_eq!(found.files.checkpoint_version(), Some(3));
+    assert_eq!(versions(found.files.commits()), [4, 5]);
+    assert_eq!(found.latest, 5);
+    assert!(found.listed);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.reads, ["_last_checkpoint"]);
+    assert_eq!(requests.lists, [format!("{:020}", 3)]);
+    assert!(requests.probes.is_empty());
+    // Listed files carry their sizes.
+    assert_eq!(found.files.commits()[0].size(), Some(14));
+}
+
+#[test]
+fn listing_without_a_hint_selects_the_newest_checkpoint_from_version_zero() {
+    let table = Table::new();
+    table.commits(0..=5).checkpoint(2).checkpoint(4);
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(found.files.checkpoint_version(), Some(4));
+    assert_eq!(versions(found.files.commits()), [5]);
+    let requests = requests.lock().unwrap();
+    assert!(requests.reads.is_empty());
+    assert_eq!(requests.lists, [format!("{:020}", 0)]);
+}
+
+#[test]
+fn listing_skips_log_subdirectories() {
+    let table = Table::new();
+    table
+        .commits(0..=2)
+        .put("_sidecars/00000000000000000001.checkpoint.x.parquet", "s")
+        .put(
+            "_staged_commits/00000000000000000003.3a0d65cd-4a56-49a8-937b-95f9e3ee90e5.json",
+            "s",
+        );
+    let (engine, _) = table.engine();
+    let found = table.discovery().run(engine.as_ref()).unwrap();
+    assert_eq!(versions(found.files.commits()), [0, 1, 2]);
+    assert_eq!(found.latest, 2);
+}
+
+#[test]
+fn listing_honors_the_end_version() {
+    let table = Table::new();
+    table.commits(0..=5).checkpoint(4).hint(4);
+    let (engine, _) = table.engine();
+    let found = table
+        .discovery()
+        .with_end_version(3)
+        .run(engine.as_ref())
+        .unwrap();
+    assert_eq!(found.files.checkpoint_version(), None);
+    assert_eq!(versions(found.files.commits()), [0, 1, 2, 3]);
+    assert_eq!(found.latest, 3);
+}
+
+#[test]
+fn listing_with_a_known_checkpoint_lists_only_after_it() {
+    let table = Table::new();
+    table.commits(0..=5).checkpoint(2).checkpoint(4);
+    let (engine, requests) = table.engine();
+    let known = LogFile::try_new(
+        table
+            .root
+            .log_root()
+            .unwrap()
+            .join("00000000000000000002.checkpoint.parquet")
+            .unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::Known(vec![known]))
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(found.files.checkpoint_version(), Some(2));
+    assert_eq!(versions(found.files.commits()), [3, 4, 5]);
+    assert_eq!(requests.lock().unwrap().lists, [format!("{:020}", 3)]);
+}
+
+#[test]
+fn listing_fails_on_a_gap_in_the_commits() {
+    let table = Table::new();
+    table.commits([0, 1, 3]);
+    let (engine, _) = table.engine();
+    let result = table.discovery().run(engine.as_ref());
+    assert!(
+        matches!(result, Err(KernelError::MissingVersion(2))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn listing_keeps_original_commits_a_newer_checkpoint_covers() {
+    let table = Table::new();
+    table.commits(0..=6).checkpoint(4).hint(4);
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_original_commits(2)
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(found.files.checkpoint_version(), Some(4));
+    assert_eq!(versions(found.files.commits()), [5, 6]);
+    assert_eq!(versions(&found.original_commits), [2, 3, 4, 5, 6]);
+    assert_eq!(requests.lock().unwrap().lists, [format!("{:020}", 2)]);
+}
+
+// === Missing hinted checkpoint ===
+
+#[rstest]
+#[case::older_checkpoint(Some(2), Some(2), vec![3, 4, 5, 6])]
+#[case::no_older_checkpoint(None, None, vec![0, 1, 2, 3, 4, 5, 6])]
+fn missing_hinted_checkpoint_recovers_an_older_one(
+    #[case] older: Option<Version>,
+    #[case] expected_checkpoint: Option<Version>,
+    #[case] expected_commits: Vec<Version>,
+) {
+    let table = Table::new();
+    table.commits(0..=6).hint(4);
+    if let Some(version) = older {
+        table.checkpoint(version);
+    }
+    let (engine, _) = table.engine();
+
+    let fail = table.discovery().run(engine.as_ref());
+    assert!(
+        matches!(fail, Err(KernelError::InvalidCheckpoint(_))),
+        "{fail:?}"
+    );
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::ReadLastCheckpoint {
+            on_missing: MissingHintedCheckpoint::RecoverOlder,
+        })
+        .run(engine.as_ref())
+        .unwrap();
+    assert_eq!(found.files.checkpoint_version(), expected_checkpoint);
+    assert_eq!(versions(found.files.commits()), expected_commits);
+    assert_eq!(found.latest, 6);
+}
+
+#[test]
+fn by_name_discovery_recovers_a_missing_hinted_checkpoint_when_asked() {
+    let table = Table::new();
+    table.commits(0..=6).checkpoint(2).hint(4);
+    let (engine, _) = table.engine();
+
+    // Taken by name: the missing checkpoint is found only when it is read.
+    let found = table
+        .discovery()
+        .with_commit_discovery(probe(4, ProbeStop::UntilNotFound))
+        .run(engine.as_ref())
+        .unwrap();
+    assert_eq!(found.files.checkpoint_version(), Some(4));
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::ReadLastCheckpoint {
+            on_missing: MissingHintedCheckpoint::RecoverOlder,
+        })
+        .with_commit_discovery(probe(2, ProbeStop::UntilNotFound))
+        .run(engine.as_ref())
+        .unwrap();
+    assert_eq!(found.files.checkpoint_version(), Some(2));
+    assert_eq!(versions(found.files.commits()), [3, 4, 5, 6]);
+}
+
+// === Probing ===
+
+#[test]
+fn probe_finds_new_commits_by_name() {
+    let table = Table::new();
+    table.commits(0..=7);
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(probe(5, ProbeStop::UntilNotFound))
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(versions(found.files.commits()), [6, 7]);
+    assert_eq!(found.latest, 7);
+    assert!(!found.listed);
+    assert_eq!(found.probed.len(), 2);
+    assert_eq!(found.files.commits()[1].size(), Some(17));
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.probes,
+        [6, 7, 8].map(|v| format!("{v:020}.json")).to_vec()
+    );
+    assert!(requests.lists.is_empty() && requests.reads.is_empty());
+}
+
+#[test]
+fn probe_of_an_unchanged_table_makes_one_request() {
+    let table = Table::new();
+    table.commits(0..=7);
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(probe(7, ProbeStop::UntilNotFound))
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert!(found.files.commits().is_empty());
+    assert_eq!(found.latest, 7);
+    assert_eq!(requests.lock().unwrap().probes.len(), 1);
+}
+
+#[rstest]
+#[case::by_count(1, u64::MAX, vec![6], Some(7))]
+#[case::by_bytes(10, 16 + 17 - 1, vec![6], Some(7))]
+#[case::first_over(10, 1, vec![], Some(6))]
+#[case::within(10, u64::MAX, vec![6, 7], None)]
+fn probe_stops_at_the_first_commit_over_its_bound(
+    #[case] max_commits: u64,
+    #[case] max_bytes: u64,
+    #[case] expected: Vec<Version>,
+    #[case] stopped_over: Option<Version>,
+) {
+    let table = Table::new();
+    table.commits(0..=7).checkpoint(5).hint(5);
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(probe(
+            5,
+            ProbeStop::StopOver {
+                max_commits,
+                max_bytes,
+            },
+        ))
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(versions(found.files.commits()), expected);
+    assert_eq!(found.stopped_over, stopped_over);
+    let requests = requests.lock().unwrap();
+    assert!(requests.reads.is_empty(), "no hint read");
+    let expected_probes = expected.len() + 1;
+    assert_eq!(requests.probes.len(), expected_probes);
+}
+
+#[test]
+fn probe_continues_from_the_hint_after_its_limit() {
+    let table = Table::new();
+    table.commits(0..=9).checkpoint(8).hint(8);
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(probe(5, ProbeStop::ContinueFromHintAfter(1)))
+        .with_original_commits(6)
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(found.files.checkpoint_version(), Some(8));
+    assert_eq!(versions(found.files.commits()), [9]);
+    assert_eq!(found.latest, 9);
+    assert_eq!(versions(&found.original_commits), [6, 7, 8, 9]);
+    // Skipped originals are named without a request.
+    assert_eq!(found.original_commits[1].size(), None);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.reads, ["_last_checkpoint"]);
+    assert_eq!(
+        requests.probes,
+        [6, 9, 10].map(|v| format!("{v:020}.json")).to_vec()
+    );
+}
+
+// === Known names ===
+
+#[test]
+fn known_commits_cost_no_request() {
+    let table = Table::new();
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(CommitDiscovery::Known {
+            from: 6,
+            through: 9,
+            sizes: vec![(6, 100)],
+        })
+        .with_original_commits(6)
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(versions(found.files.commits()), [6, 7, 8, 9]);
+    assert_eq!(found.files.commits()[0].size(), Some(100));
+    assert_eq!(found.files.commits()[1].size(), None);
+    assert_eq!(versions(&found.original_commits), [6, 7, 8, 9]);
+    assert_eq!(found.latest, 9);
+    assert_eq!(*requests.lock().unwrap(), Requests::default());
+}
+
+#[test]
+fn hinted_checkpoint_is_named_from_the_hint() {
+    let table = Table::new();
+    table.put("_last_checkpoint", r#"{"version":4,"size":1,"parts":2}"#);
+    let (engine, requests) = table.engine();
+
+    let found = table
+        .discovery()
+        .with_commit_discovery(CommitDiscovery::Known {
+            from: 5,
+            through: 6,
+            sizes: vec![],
+        })
+        .run(engine.as_ref())
+        .unwrap();
+
+    let parts = found.files.checkpoint_parts();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        parts[1].kind(),
+        LogFileKind::CheckpointPart {
+            part: 2,
+            num_parts: 2
+        }
+    );
+    assert_eq!(versions(found.files.commits()), [5, 6]);
+    assert_eq!(requests.lock().unwrap().reads, ["_last_checkpoint"]);
+}

@@ -107,6 +107,7 @@ pub mod expressions;
 mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;
+pub mod log_discovery;
 mod log_file;
 mod log_path;
 mod log_reader;
@@ -1342,6 +1343,9 @@ pub enum ReferenceKind {
     DeletionVectorRelative,
     /// A deletion vector stored with storage type `p`: an absolute path.
     DeletionVectorAbsolute,
+    /// A checkpoint file named by log content, such as the V2 checkpoint `_last_checkpoint`
+    /// names.
+    Checkpoint,
 }
 
 /// The `Engine` trait encapsulates the functionality an engine or connector provides to operate
