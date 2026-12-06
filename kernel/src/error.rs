@@ -333,6 +333,18 @@ pub enum KernelError {
     #[error("File not found: {0}")]
     FileNotFound(String),
 
+    /// A Delta log file could not be found when it was read.
+    ///
+    /// `taken_by_name` is true when the file was named without its existence being checked (for
+    /// example, a commit discovery took by name), so its absence was first seen by this read.
+    #[error("Log file not found: {path} (taken by name: {taken_by_name})")]
+    LogFileNotFound {
+        /// Whether the file was named without checking that it exists.
+        taken_by_name: bool,
+        /// The file's location.
+        path: String,
+    },
+
     /// A column was requested, but not found
     #[error("{0}")]
     MissingColumn(String),
