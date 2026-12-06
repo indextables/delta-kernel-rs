@@ -47,6 +47,7 @@ pub(crate) const ROW_TRACKING_PRESERVED_TAG: &str = "delta.rowTracking.preserved
 
 pub mod deletion_vector;
 pub mod deletion_vector_writer;
+mod roaring_validation;
 pub mod set_transaction;
 
 mod schema_deserializer;
