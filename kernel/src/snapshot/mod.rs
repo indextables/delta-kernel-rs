@@ -1024,8 +1024,7 @@ impl Snapshot {
     }
 
     /// Get the [`TableConfiguration`] for this [`Snapshot`].
-    #[internal_api]
-    pub(crate) fn table_configuration(&self) -> &TableConfiguration {
+    pub fn table_configuration(&self) -> &TableConfiguration {
         &self.table_configuration
     }
 
