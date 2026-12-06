@@ -1,10 +1,8 @@
 //! Code relating to parsing and using deletion vectors
 
-use std::io::{Cursor, Read};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use crc::{CRC_32_ISO_HDLC, Crc};
 use delta_kernel::schema::derive_macro_utils::ToDataType;
 use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData, internal_api};
@@ -577,108 +575,102 @@ impl DeletionVectorDescriptor {
                 }
             }
             Some(path) => {
-                let size_in_bytes: u32 =
-                    self.size_in_bytes
-                        .try_into()
-                        .or(Err(KernelError::DeletionVector(format!(
-                            "size_in_bytes doesn't fit in usize for {path}"
-                        ))))?;
-
                 let dv_data = storage.read_small_file((path.clone(), None))?;
-                let dv_data_len = dv_data.len();
-
-                self.validate_framing(&dv_data, &path)?;
-
-                let mut cursor = Cursor::new(dv_data);
-
-                // DV blob layout, starting at this_dv_start (the descriptor's offset):
-                // +---------------+-----------------+ <- this_dv_start
-                // | 4 bytes       |  dv_size        |
-                // +---------------+-----------------+
-                // | 4 bytes       |  magic value    |
-                // +---------------+-----------------+ <- bitmap_start
-                // | dv_size - 4   |  bitmap         |
-                // +---------------+-----------------+ <- crc_start
-                // | 4 bytes       |  CRC            |
-                // +---------------+-----------------+
-
-                let this_dv_start: usize =
-                    self.offset
-                        .unwrap_or(1)
-                        .try_into()
-                        .or(Err(KernelError::DeletionVector(format!(
-                            "Offset {:?} doesn't fit in usize for {path}",
-                            self.offset
-                        ))))?;
-                let magic_start = this_dv_start + 4;
-                // bitmap_start = this_dv_start + 4 (dv_size field) + 4 (magic field)
-                let bitmap_start = this_dv_start + 8;
-                // crc_start = this_dv_start + 4 (dv_size field) + dv_size (magic field + bitmap)
-                // Safety: size_in_bytes is checked to fit in u32 which for all known platforms
-                // should fix in usize range.
-                let crc_start = this_dv_start + 4 + (size_in_bytes as usize);
-                require!(
-                    this_dv_start < dv_data_len,
-                    Error::Kernel(KernelError::DeletionVector(format!(
-                        "This DV start is out of bounds for {path} (Offset: {this_dv_start} >= Size: {dv_data_len})"
-                    )))
-                );
-
-                cursor.set_position(this_dv_start as u64);
-                let dv_size = read_u32(&mut cursor, Endian::Big)?;
-                require!(
-                    dv_size == size_in_bytes,
-                    Error::Delta(DeltaError::deletion_vector_size_mismatch(Some(Box::new(
-                        KernelError::DeletionVector(format!(
-                            "DV size mismatch for {path}. Log indicates {size_in_bytes}, file says: {dv_size}"
-                        ))
-                    ))))
-                );
-                let magic = read_u32(&mut cursor, Endian::Little)?;
-                require!(
-                    magic == ROARING_BITMAP_PORTABLE_MAGIC,
-                    Error::Kernel(KernelError::DeletionVector(format!(
-                        "Invalid magic {magic} for {path}"
-                    )))
-                );
-
-                let bytes = cursor.into_inner();
-
-                // +4 to account for CRC value
-                require!(
-                    bytes.len() >= crc_start + 4,
-                    Error::Kernel(KernelError::DeletionVector(format!(
-                        "Can't read deletion vector for {path} as there are not enough bytes. Expected {}, but got {}",
-                        crc_start + 4,
-                        bytes.len()
-                    )))
-                );
-
-                let mut crc_cursor: Cursor<Bytes> =
-                    Cursor::new(bytes.slice(crc_start..crc_start + 4));
-                let crc = read_u32(&mut crc_cursor, Endian::Big)?;
-                let crc32 = create_dv_crc32();
-                // CRC is calculated from magic field through end of bitmap
-                // Safety: verified bytes is larger than crc_start + 4, above.
-                let expected_crc = crc32.checksum(&bytes.slice(magic_start..crc_start));
-                require!(
-                    crc == expected_crc,
-                    Error::Delta(DeltaError::deletion_vector_checksum_mismatch(Some(
-                        Box::new(KernelError::DeletionVector(format!(
-                            "CRC32 checksum mismatch for {path}. Got: {crc}, expected: {expected_crc}"
-                        )))
-                    )))
-                );
-                // Safety: verified bytes is larger than crc_start + 4, above.
-                let dv_bytes = bytes.slice(bitmap_start..crc_start);
-                let cursor = Cursor::new(dv_bytes);
-                Ok(RoaringTreemap::deserialize_from(cursor).map_err(|err| {
+                let offset = self.blob_offset(&path)?;
+                self.validate_file_header(&dv_data, offset, &path)?;
+                let blob = dv_data.get(offset..).ok_or_else(|| {
                     KernelError::DeletionVector(format!(
-                        "Failed to deserialize deletion vector for {path}: {err}"
+                        "This DV start is out of bounds for {path} (Offset: {offset} >= Size: {})",
+                        dv_data.len()
                     ))
-                })?)
+                })?;
+                self.decode_blob(blob, &path)
             }
         }
+    }
+
+    /// The blob's byte offset in its file: the descriptor's `offset`, 0 when absent.
+    fn blob_offset(&self, path: &Url) -> KernelResult<usize> {
+        self.offset.unwrap_or(0).try_into().map_err(|_| {
+            KernelError::DeletionVector(format!(
+                "Offset {:?} doesn't fit in usize for {path}",
+                self.offset
+            ))
+        })
+    }
+
+    /// Decodes a blob that starts at its size field.
+    ///
+    /// ```text
+    /// +---------------+-----------------+ <- blob start (the descriptor's offset)
+    /// | 4 bytes       |  dv_size (BE)   |
+    /// +---------------+-----------------+
+    /// | 4 bytes       |  magic (LE)     |
+    /// +---------------+-----------------+
+    /// | dv_size - 4   |  bitmap         |
+    /// +---------------+-----------------+
+    /// | 4 bytes       |  CRC-32 (BE)    |
+    /// +---------------+-----------------+
+    /// ```
+    fn decode_blob(&self, blob: &[u8], path: &Url) -> Result<RoaringTreemap> {
+        let size_in_bytes: u32 =
+            self.size_in_bytes
+                .try_into()
+                .or(Err(KernelError::DeletionVector(format!(
+                    "size_in_bytes doesn't fit in usize for {path}"
+                ))))?;
+        let crc_start = 4 + size_in_bytes as usize;
+        require!(
+            blob.len() >= 8,
+            Error::Kernel(KernelError::DeletionVector(format!(
+                "Can't read deletion vector for {path} as there are not enough bytes. Expected \
+                 at least 8, but got {}",
+                blob.len()
+            )))
+        );
+        let dv_size = slice_to_u32(&blob[..4], Endian::Big)?;
+        require!(
+            dv_size == size_in_bytes,
+            Error::Delta(DeltaError::deletion_vector_size_mismatch(Some(Box::new(
+                KernelError::DeletionVector(format!(
+                    "DV size mismatch for {path}. Log indicates {size_in_bytes}, file says: \
+                     {dv_size}"
+                ))
+            ))))
+        );
+        let magic = slice_to_u32(&blob[4..8], Endian::Little)?;
+        require!(
+            magic == ROARING_BITMAP_PORTABLE_MAGIC,
+            Error::Kernel(KernelError::DeletionVector(format!(
+                "Invalid magic {magic} for {path}"
+            )))
+        );
+        require!(
+            blob.len() >= crc_start + 4,
+            Error::Kernel(KernelError::DeletionVector(format!(
+                "Can't read deletion vector for {path} as there are not enough bytes. Expected \
+                 {}, but got {}",
+                crc_start + 4,
+                blob.len()
+            )))
+        );
+        let crc = slice_to_u32(&blob[crc_start..crc_start + 4], Endian::Big)?;
+        // The checksum covers the magic and the bitmap.
+        let expected_crc = create_dv_crc32().checksum(&blob[4..crc_start]);
+        require!(
+            crc == expected_crc,
+            Error::Delta(DeltaError::deletion_vector_checksum_mismatch(Some(
+                Box::new(KernelError::DeletionVector(format!(
+                    "CRC32 checksum mismatch for {path}. Got: {crc}, expected: {expected_crc}"
+                )))
+            )))
+        );
+        let bitmap = &blob[8..crc_start];
+        Ok(RoaringTreemap::deserialize_from(bitmap).map_err(|err| {
+            KernelError::DeletionVector(format!(
+                "Failed to deserialize deletion vector for {path}: {err}"
+            ))
+        })?)
     }
 
     /// Materialize the row indexes of the deletion vector as a `Vec<u64>` in which each element
@@ -687,26 +679,26 @@ impl DeletionVectorDescriptor {
         Ok(self.read(storage, parent)?.into_iter().collect())
     }
 
-    /// Validates the deletion vector file's framing: a Delta DV file or, as a reader-side leniency
-    /// for Iceberg interop, a Puffin file.
-    ///
-    /// A Delta DV file opens with a 1-byte version header, then one or more blobs; the descriptor's
-    /// `offset` points at the first blob:
+    /// Checks the deletion vector file's header, when the read holds it and the blob starts after
+    /// it: a Delta DV file's version byte, or, as a reader-side leniency for Iceberg interop, a
+    /// Puffin file's magic.
     ///
     /// ```text
     /// +---------------+-----------------+
-    /// |  num bytes    |  value          |
-    /// +===============+=================+
-    /// | 1 byte        |  version        |
+    /// | 1 byte        |  version (1)    |
     /// +---------------+-----------------+
-    /// | offset-1      |  other dvs...   |
-    /// +---------------+-----------------+ <- offset (first blob)
+    /// | offset-1      |  other blobs... |
+    /// +---------------+-----------------+ <- offset (this blob)
     /// ```
-    fn validate_framing(&self, dv_data: &[u8], path: &Url) -> KernelResult<()> {
+    ///
+    /// A blob at offset 0 begins at the file's first byte, so no header precedes it to check.
+    fn validate_file_header(&self, dv_data: &[u8], offset: usize, path: &Url) -> KernelResult<()> {
+        if offset == 0 {
+            return Ok(());
+        }
         if dv_data.starts_with(&PUFFIN_MAGIC) {
             require!(
-                self.offset
-                    .is_some_and(|offset| offset >= PUFFIN_MAGIC.len() as i32),
+                offset >= PUFFIN_MAGIC.len(),
                 KernelError::DeletionVector(format!(
                     "Puffin deletion vector requires an explicit offset >= {} for {path}",
                     PUFFIN_MAGIC.len()
@@ -733,18 +725,6 @@ enum Endian {
 /// This ensures consistent CRC algorithm usage for deletion vectors.
 pub(crate) fn create_dv_crc32() -> Crc<u32> {
     Crc::<u32>::new(&CRC_32_ISO_HDLC)
-}
-
-/// small helper to read a big or little endian u32 from a cursor
-fn read_u32(cursor: &mut Cursor<Bytes>, endian: Endian) -> KernelResult<u32> {
-    let mut buf = [0; 4];
-    cursor
-        .read(&mut buf)
-        .map_err(|err| KernelError::DeletionVector(err.to_string()))?;
-    match endian {
-        Endian::Big => Ok(u32::from_be_bytes(buf)),
-        Endian::Little => Ok(u32::from_le_bytes(buf)),
-    }
 }
 
 /// decode a slice into a u32
@@ -1437,14 +1417,19 @@ mod tests {
         assert_eq!(tree_map.iter().collect::<Vec<_>>(), vec![0, 9]);
     }
 
-    // A Puffin-framed DV needs an explicit offset past the `PFA1` magic; without one the reader
-    // cannot fall back to the Delta version-header default, so it errors rather than misreading.
-    #[test]
-    fn test_deletion_vector_read_puffin_requires_offset() {
-        let (dv, parent) = puffin_fixture_dv(None);
+    // A blob inside a Puffin file starts past the `PFA1` magic: an offset within the magic is
+    // refused rather than misread, and an absent offset (0) reads the magic as the blob's size.
+    #[rstest::rstest]
+    #[case::within_magic(Some(2), "requires an explicit offset")]
+    #[case::absent(None, "size mismatch")]
+    fn test_deletion_vector_read_puffin_requires_offset(
+        #[case] offset: Option<i32>,
+        #[case] expected: &str,
+    ) {
+        let (dv, parent) = puffin_fixture_dv(offset);
         assert_result_error_with_message(
             dv.read(SyncEngine::new().storage_handler(), &parent),
-            "requires an explicit offset",
+            expected,
         );
     }
 
@@ -2067,5 +2052,86 @@ mod tests {
         assert_eq!(descriptor.offset, Some(7));
         assert_eq!(descriptor.size_in_bytes, 42);
         assert_eq!(descriptor.cardinality, 9);
+    }
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use roaring::RoaringTreemap;
+    use rstest::rstest;
+    use url::Url;
+
+    use super::*;
+    use crate::Engine as _;
+    use crate::engine::sync::SyncEngine;
+
+    const FIXTURE: &str =
+        "tests/data/table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin";
+
+    /// The fixture's single blob: its size field, magic, bitmap and checksum.
+    fn fixture_blob() -> Vec<u8> {
+        std::fs::read(FIXTURE).unwrap()[1..1 + 4 + 36 + 4].to_vec()
+    }
+
+    fn descriptor(offset: Option<i32>) -> DeletionVectorDescriptor {
+        DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::PersistedRelative,
+            path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".to_string(),
+            offset,
+            size_in_bytes: 36,
+            cardinality: 2,
+        }
+    }
+
+    /// Writes `file` where `descriptor` resolves under a fresh table directory.
+    fn write(descriptor: &DeletionVectorDescriptor, file: &[u8]) -> (tempfile::TempDir, Url) {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = Url::from_directory_path(dir.path()).unwrap();
+        let path = descriptor.absolute_path(&parent).unwrap().unwrap();
+        std::fs::write(path.to_file_path().unwrap(), file).unwrap();
+        (dir, parent)
+    }
+
+    fn expected() -> RoaringTreemap {
+        RoaringTreemap::from_iter([0u64, 9])
+    }
+
+    #[rstest]
+    #[case::absent_offset(None)]
+    #[case::zero_offset(Some(0))]
+    fn blob_at_offset_zero_decodes_without_a_header(#[case] offset: Option<i32>) {
+        let descriptor = descriptor(offset);
+        let (_dir, parent) = write(&descriptor, &fixture_blob());
+        let storage = SyncEngine::new().storage_handler();
+        assert_eq!(descriptor.read(storage, &parent).unwrap(), expected());
+    }
+
+    #[test]
+    fn versioned_file_with_a_blob_at_offset_one_decodes() {
+        let descriptor = descriptor(Some(1));
+        let (_dir, parent) = write(&descriptor, &std::fs::read(FIXTURE).unwrap());
+        let storage = SyncEngine::new().storage_handler();
+        assert_eq!(descriptor.read(storage, &parent).unwrap(), expected());
+    }
+
+    #[test]
+    fn wrong_version_byte_is_refused() {
+        let descriptor = descriptor(Some(1));
+        let mut file = std::fs::read(FIXTURE).unwrap();
+        file[0] = 2;
+        let (_dir, parent) = write(&descriptor, &file);
+        let storage = SyncEngine::new().storage_handler();
+        let error = descriptor.read(storage, &parent).unwrap_err();
+        assert!(error.to_string().contains("Invalid version 2"), "{error}");
+    }
+
+    #[test]
+    fn puffin_file_with_a_blob_at_offset_four_decodes() {
+        let descriptor = descriptor(Some(4));
+        let mut file = PUFFIN_MAGIC.to_vec();
+        file.extend(fixture_blob());
+        let (_dir, parent) = write(&descriptor, &file);
+        let storage = SyncEngine::new().storage_handler();
+        assert_eq!(descriptor.read(storage, &parent).unwrap(), expected());
     }
 }
