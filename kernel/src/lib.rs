@@ -121,6 +121,7 @@ pub mod plans;
 pub mod scan;
 pub mod schema;
 pub mod snapshot;
+pub mod stats_decoder;
 pub mod struct_patch;
 pub mod table_changes;
 pub mod table_configuration;
