@@ -174,6 +174,26 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
         self.inner.check_reference(kind, raw, resolved)
     }
 
+    /// Probes for a file after checking the default token for cancellation.
+    fn probe(&self, path: &Url) -> KernelResult<Option<FileMeta>> {
+        check_cancelled(Some(&self.cancellation_token))?;
+        self.inner.probe(path)
+    }
+
+    /// Lists immediate children, applying the default token to the listing.
+    fn list_from_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        check_cancelled(Some(&self.cancellation_token))?;
+        let files = self.inner.list_from_shallow(path, end)?;
+        Ok(Box::new(CancellableIterator::new(
+            files,
+            Some(self.cancellation_token.clone()),
+        )))
+    }
+
     /// Returns file metadata after checking the default token for cancellation.
     ///
     /// `StorageHandler::head` accepts no cancellation token, so this wrapper cannot
