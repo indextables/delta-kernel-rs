@@ -17,7 +17,7 @@ use crate::path_encoding::uri_decode_path;
 use crate::schema::DataType;
 use crate::snapshot::Snapshot;
 use crate::utils::require;
-use crate::{DeltaError, Error, KernelError, KernelResult, Result, Scalar, StorageHandler};
+use crate::{DeltaError, Engine, Error, KernelError, KernelResult, Result, Scalar, StorageHandler};
 
 /// Magic number for portable RoaringBitmap serialization format.
 /// This is the standard format defined in the RoaringBitmap Specification
@@ -587,6 +587,33 @@ impl DeletionVectorDescriptor {
                 self.decode_blob(blob, &path)
             }
         }
+    }
+
+    /// Reads a stored deletion vector with one ranged request for its blob alone.
+    ///
+    /// The request covers `[offset, offset + 4 + sizeInBytes + 4)`: the blob's size field, its
+    /// bitmap, and its checksum. An absent `offset` is 0, as the protocol says. The blob's framing
+    /// (size, magic and CRC-32) is checked as [`Self::read`] checks it; the file header is not
+    /// read, so it is not checked. An inline vector makes no request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed vector, a size or checksum mismatch, or a failed read.
+    pub fn read_blob(&self, engine: &dyn Engine, parent: &Url) -> Result<RoaringTreemap> {
+        let Some(path) = self.absolute_path(parent)? else {
+            return self.read(engine.storage_handler(), parent);
+        };
+        let offset = self.blob_offset(&path)? as u64;
+        let size = u64::try_from(self.size_in_bytes)
+            .map_err(|_| KernelError::DeletionVector(format!("negative sizeInBytes for {path}")))?;
+        let range = offset..offset + 4 + size + 4;
+        let mut reads = engine
+            .storage_handler()
+            .read_files(vec![(path.clone(), Some(range))])?;
+        let blob = reads.next().ok_or_else(|| {
+            KernelError::DeletionVector(format!("no data read for deletion vector {path}"))
+        })??;
+        self.decode_blob(&blob, &path)
     }
 
     /// The blob's byte offset in its file: the descriptor's `offset`, 0 when absent.
@@ -2057,13 +2084,17 @@ mod tests {
 
 #[cfg(test)]
 mod blob_tests {
+    use std::sync::{Arc, Mutex};
+
+    use bytes::Bytes;
     use roaring::RoaringTreemap;
     use rstest::rstest;
     use url::Url;
 
     use super::*;
-    use crate::Engine as _;
+    use crate::engine::DelegatingEngine;
     use crate::engine::sync::SyncEngine;
+    use crate::{FileMeta, FileSlice, KernelResultIterator};
 
     const FIXTURE: &str =
         "tests/data/table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin";
@@ -2090,6 +2121,56 @@ mod blob_tests {
         let path = descriptor.absolute_path(&parent).unwrap().unwrap();
         std::fs::write(path.to_file_path().unwrap(), file).unwrap();
         (dir, parent)
+    }
+
+    type Ranges = Arc<Mutex<Vec<FileSlice>>>;
+
+    /// Records the byte ranges read.
+    struct RecordingRanges {
+        inner: Arc<dyn StorageHandler>,
+        ranges: Ranges,
+    }
+
+    impl StorageHandler for RecordingRanges {
+        fn list_from(
+            &self,
+            path: &Url,
+            end: Option<&Url>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+            self.inner.list_from(path, end)
+        }
+        fn read_files(
+            &self,
+            files: Vec<FileSlice>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+            self.ranges.lock().unwrap().extend(files.iter().cloned());
+            self.inner.read_files(files)
+        }
+        fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+            self.inner.copy_atomic(src, dest)
+        }
+        fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
+            self.inner.put(path, data, overwrite)
+        }
+        fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+            self.inner.head(path)
+        }
+        fn delete(&self, path: &Url) -> KernelResult<()> {
+            self.inner.delete(path)
+        }
+    }
+
+    fn recording_engine() -> (DelegatingEngine, Ranges) {
+        let inner = Arc::new(SyncEngine::new());
+        let ranges = Ranges::default();
+        let storage = RecordingRanges {
+            inner: inner.storage_handler(),
+            ranges: ranges.clone(),
+        };
+        (
+            DelegatingEngine::new(inner).with_storage_handler(Arc::new(storage)),
+            ranges,
+        )
     }
 
     fn expected() -> RoaringTreemap {
@@ -2133,5 +2214,66 @@ mod blob_tests {
         let (_dir, parent) = write(&descriptor, &file);
         let storage = SyncEngine::new().storage_handler();
         assert_eq!(descriptor.read(storage, &parent).unwrap(), expected());
+    }
+
+    #[rstest]
+    #[case::absent_offset(None)]
+    #[case::zero_offset(Some(0))]
+    fn read_blob_at_offset_zero_requests_the_blob_alone(#[case] offset: Option<i32>) {
+        let descriptor = descriptor(offset);
+        let (_dir, parent) = write(&descriptor, &fixture_blob());
+        let (engine, ranges) = recording_engine();
+        assert_eq!(descriptor.read_blob(&engine, &parent).unwrap(), expected());
+        let ranges = ranges.lock().unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].1, Some(0..44));
+    }
+
+    #[test]
+    fn read_blob_after_a_version_byte_requests_the_blob_alone() {
+        let descriptor = descriptor(Some(1));
+        let (_dir, parent) = write(&descriptor, &std::fs::read(FIXTURE).unwrap());
+        let (engine, ranges) = recording_engine();
+        assert_eq!(descriptor.read_blob(&engine, &parent).unwrap(), expected());
+        let ranges = ranges.lock().unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].1, Some(1..45));
+    }
+
+    #[test]
+    fn read_blob_does_not_check_the_file_header() {
+        let descriptor = descriptor(Some(1));
+        let mut file = std::fs::read(FIXTURE).unwrap();
+        file[0] = 2;
+        let (_dir, parent) = write(&descriptor, &file);
+        let (engine, _) = recording_engine();
+        assert_eq!(descriptor.read_blob(&engine, &parent).unwrap(), expected());
+    }
+
+    #[test]
+    fn read_blob_in_a_puffin_file_decodes() {
+        let descriptor = descriptor(Some(4));
+        let mut file = PUFFIN_MAGIC.to_vec();
+        file.extend(fixture_blob());
+        let (_dir, parent) = write(&descriptor, &file);
+        let (engine, ranges) = recording_engine();
+        assert_eq!(descriptor.read_blob(&engine, &parent).unwrap(), expected());
+        assert_eq!(ranges.lock().unwrap()[0].1, Some(4..48));
+    }
+
+    #[test]
+    fn read_blob_of_an_inline_vector_makes_no_request() {
+        let descriptor = DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::Inline,
+            path_or_inline_dv: "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L"
+                .to_string(),
+            offset: None,
+            size_in_bytes: 44,
+            cardinality: 6,
+        };
+        let parent = Url::parse("memory:///table/").unwrap();
+        let (engine, ranges) = recording_engine();
+        assert_eq!(descriptor.read_blob(&engine, &parent).unwrap().len(), 6);
+        assert!(ranges.lock().unwrap().is_empty());
     }
 }
