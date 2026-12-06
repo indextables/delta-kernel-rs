@@ -17,6 +17,7 @@ use crate::{Engine, FileMeta, KernelError, KernelResult, KernelResultIterator, R
 #[allow(unused)]
 pub(crate) struct CheckpointManifestReader {
     actions: Box<dyn KernelResultIterator<ActionsBatch>>,
+    engine: Arc<dyn Engine>,
     sidecar_visitor: SidecarVisitor,
     log_root: Url,
     is_complete: bool,
@@ -63,6 +64,7 @@ impl CheckpointManifestReader {
         let actions = Box::new(actions.map_ok(|batch_res| ActionsBatch::new(batch_res, false)));
         Ok(Self {
             actions,
+            engine,
             sidecar_visitor: SidecarVisitor::default(),
             log_root,
             is_complete: false,
@@ -86,7 +88,7 @@ impl CheckpointManifestReader {
             .sidecar_visitor
             .sidecars
             .into_iter()
-            .map(|s| s.to_filemeta(&self.log_root))
+            .map(|s| s.to_checked_filemeta(self.engine.as_ref(), &self.log_root))
             .try_collect()?;
 
         Ok(sidecars)
