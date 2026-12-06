@@ -17,7 +17,7 @@ use crate::snapshot::{IncrementalReplay, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 use crate::table_root::TableLocation;
 use crate::utils::{require, try_parse_uri};
-use crate::{KernelError, KernelResult, Result, Snapshot, Version};
+use crate::{KernelError, KernelResult, LogFileSet, Result, Snapshot, TableRoot, Version};
 
 /// The freshness claim for the version carried by a [`SnapshotHint`].
 ///
@@ -26,9 +26,7 @@ use crate::{KernelError, KernelResult, Result, Snapshot, Version};
 /// version, while [`Unverified`](Self::Unverified) makes it false.
 /// Connector inputs supply this claim; exports preserve the snapshot's build-time claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-#[internal_api]
-pub(crate) enum SnapshotHintFreshness {
+pub enum SnapshotHintFreshness {
     /// The hinted version was not established as latest.
     Unverified,
     /// The hinted version was established as latest when the claim was made.
@@ -40,9 +38,7 @@ pub(crate) enum SnapshotHintFreshness {
 /// Publication is separate from ratification: staged commits can belong to a snapshot without
 /// having been published. Neither the snapshot version nor its freshness establishes publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-#[internal_api]
-pub(crate) enum PublicationWatermark {
+pub enum PublicationWatermark {
     /// Infer the highest published commit version from the supplied log paths.
     ///
     /// Staged paths do not count. If no published commit path is supplied, the watermark is
@@ -82,8 +78,7 @@ pub(crate) enum PublicationWatermark {
 /// An exception is `Snapshot::compact_log`, which reports gaps in listed original commits as
 /// `DELTA_VERSIONS_NOT_CONTIGUOUS`.
 #[derive(Debug, Clone)]
-#[internal_api]
-pub(crate) struct SnapshotHint {
+pub struct SnapshotHint {
     /// The target table version to construct.
     ///
     /// Historical commits and checkpoints in [`Self::log_segment_files`] may describe earlier
@@ -154,7 +149,35 @@ impl SnapshotHint {
         freshness: SnapshotHintFreshness,
         checkpoint_type: Option<SelectedCheckpointType>,
     ) -> KernelResult<Self> {
-        let log_root = try_parse_uri(table_root)?.join(DELTA_LOG_DIR_WITH_SLASH)?;
+        Self::try_new_at(
+            try_parse_uri(table_root)?,
+            version,
+            publication_watermark,
+            log_paths,
+            protocol,
+            metadata,
+            last_checkpoint_hint,
+            crc,
+            freshness,
+            checkpoint_type,
+        )
+    }
+
+    /// [`Self::try_new`] for a resolved table root URL.
+    #[allow(clippy::too_many_arguments)]
+    fn try_new_at(
+        table_root: url::Url,
+        version: Version,
+        publication_watermark: PublicationWatermark,
+        log_paths: Vec<LogPath>,
+        protocol: Protocol,
+        metadata: Metadata,
+        last_checkpoint_hint: Option<LastCheckpointHint>,
+        crc: Option<Arc<Crc>>,
+        freshness: SnapshotHintFreshness,
+        checkpoint_type: Option<SelectedCheckpointType>,
+    ) -> KernelResult<Self> {
+        let log_root = table_root.join(DELTA_LOG_DIR_WITH_SLASH)?;
         let mut parsed_paths: Vec<ParsedLogPath> = log_paths.into_iter().map(Into::into).collect();
         validate_snapshot_hint_paths(parsed_paths.iter(), &log_root)?;
         parsed_paths
@@ -188,6 +211,62 @@ impl SnapshotHint {
         })
     }
 
+    /// Creates a hint for the table at `root` from discovered log files and the protocol and
+    /// metadata at their version, without engine I/O.
+    ///
+    /// `files` is the checkpoint and the commits after it, as the connector discovered them; the
+    /// hint's version is theirs. Kernel validates the files' shape and, when the snapshot is built,
+    /// the protocol and metadata exactly as a snapshot load does
+    /// ([`TableConfiguration::try_new`] and
+    /// [`TableConfiguration::ensure_operation_supported`] for a snapshot load). It trusts that the
+    /// protocol and metadata came from these files. The published-commit watermark is inferred
+    /// from the commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Unsupported`] if a file's size is unknown: a snapshot reads its log
+    /// through [`FileMeta`](crate::FileMeta)s, whose size is required. Returns
+    /// [`KernelError::EmptyLog`] for an empty file set, and
+    /// [`SnapshotHintError::LogPathOutsideRoot`] if a file is outside `root`'s `_delta_log`.
+    ///
+    /// [`TableConfiguration::try_new`]: crate::table_configuration::TableConfiguration::try_new
+    /// [`TableConfiguration::ensure_operation_supported`]: crate::table_configuration::TableConfiguration::ensure_operation_supported
+    pub fn try_from_log_files(
+        root: &TableRoot,
+        files: &LogFileSet,
+        protocol: Protocol,
+        metadata: Metadata,
+        freshness: SnapshotHintFreshness,
+    ) -> KernelResult<Self> {
+        let version = files.version().ok_or(KernelError::EmptyLog)?;
+        let log_paths = files
+            .checkpoint_parts()
+            .iter()
+            .chain(files.commits())
+            .map(|file| {
+                let meta = file.to_file_meta().ok_or_else(|| {
+                    KernelError::unsupported(format!(
+                        "a snapshot hint needs the size of log file {}",
+                        file.location()
+                    ))
+                })?;
+                LogPath::try_new(meta)
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        Self::try_new_at(
+            root.as_url().clone(),
+            version,
+            PublicationWatermark::InferFromLogPaths,
+            log_paths,
+            protocol,
+            metadata,
+            None,
+            None,
+            freshness,
+            files.checkpoint_type(),
+        )
+    }
+
     /// Replaces the selected checkpoint's spec.
     #[cfg(all(test, feature = "declarative-plans"))]
     pub(crate) fn with_checkpoint_type(
@@ -199,16 +278,12 @@ impl SnapshotHint {
     }
 
     /// Returns the selected checkpoint's spec, if the hint's source knew it.
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn checkpoint_type(&self) -> Option<SelectedCheckpointType> {
+    pub fn checkpoint_type(&self) -> Option<SelectedCheckpointType> {
         self.checkpoint_type
     }
 
     /// Returns the version described by this hint.
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn version(&self) -> Version {
+    pub fn version(&self) -> Version {
         self.version
     }
 
@@ -220,9 +295,7 @@ impl SnapshotHint {
     }
 
     /// Returns the resolved publication observation, never a request for inference.
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn publication_watermark(&self) -> PublicationWatermark {
+    pub fn publication_watermark(&self) -> PublicationWatermark {
         match self.log_segment_files.max_published_version {
             Some(version) => PublicationWatermark::PublishedThrough(version),
             None => PublicationWatermark::NoPublishedCommits,
@@ -230,16 +303,12 @@ impl SnapshotHint {
     }
 
     /// Returns the protocol at the hinted version.
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn protocol(&self) -> &Protocol {
+    pub fn protocol(&self) -> &Protocol {
         &self.protocol
     }
 
     /// Returns the metadata at the hinted version.
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn metadata(&self) -> &Metadata {
+    pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
 
@@ -264,9 +333,7 @@ impl SnapshotHint {
     }
 
     /// Returns the freshness established when the hint was captured.
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn freshness(&self) -> SnapshotHintFreshness {
+    pub fn freshness(&self) -> SnapshotHintFreshness {
         self.freshness
     }
 
