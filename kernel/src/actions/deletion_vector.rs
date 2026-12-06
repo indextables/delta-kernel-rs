@@ -10,6 +10,7 @@ use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::actions::roaring_validation::validate_portable_treemap;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::{resolve_table_relative, validate_table_relative};
 use crate::expressions::StructData;
@@ -666,6 +667,7 @@ impl DeletionVectorDescriptor {
             )))
         );
         let bitmap = &blob[8..crc_start];
+        validate_portable_treemap(bitmap)?;
         Ok(RoaringTreemap::deserialize_from(bitmap).map_err(|err| {
             KernelError::DeletionVector(format!(
                 "Failed to deserialize deletion vector for {path}: {err}"
@@ -675,8 +677,20 @@ impl DeletionVectorDescriptor {
 
     /// Materialize the row indexes of the deletion vector as a `Vec<u64>` in which each element
     /// represents a row index that is deleted from the table.
+    ///
+    /// The decoded vector must hold exactly the descriptor's `cardinality` rows; this is checked
+    /// before the rows are collected.
     pub fn row_indexes(&self, storage: Arc<dyn StorageHandler>, parent: &Url) -> Result<Vec<u64>> {
-        Ok(self.read(storage, parent)?.into_iter().collect())
+        let treemap = self.read(storage, parent)?;
+        require!(
+            u64::try_from(self.cardinality).is_ok_and(|cardinality| cardinality == treemap.len()),
+            Error::Kernel(KernelError::DeletionVector(format!(
+                "deletion vector holds {} rows but its descriptor records cardinality {}",
+                treemap.len(),
+                self.cardinality
+            )))
+        );
+        Ok(treemap.into_iter().collect())
     }
 
     /// Checks the deletion vector file's header, when the read holds it and the blob starts after
@@ -2133,5 +2147,56 @@ mod blob_tests {
         let (_dir, parent) = write(&descriptor, &file);
         let storage = SyncEngine::new().storage_handler();
         assert_eq!(descriptor.read(storage, &parent).unwrap(), expected());
+    }
+
+    /// A blob whose bitmap declares `bitmaps` 32-bit bitmaps, with a valid size and checksum.
+    fn crafted_blob(bitmap: &[u8]) -> (DeletionVectorDescriptor, Vec<u8>) {
+        let mut body = ROARING_BITMAP_PORTABLE_MAGIC.to_le_bytes().to_vec();
+        body.extend(bitmap);
+        let mut blob = (body.len() as u32).to_be_bytes().to_vec();
+        blob.extend(&body);
+        blob.extend(create_dv_crc32().checksum(&body).to_be_bytes());
+        let descriptor = DeletionVectorDescriptor {
+            size_in_bytes: body.len() as i32,
+            ..descriptor(None)
+        };
+        (descriptor, blob)
+    }
+
+    #[rstest]
+    #[case::count_beyond_bytes({
+        let mut b = u64::MAX.to_le_bytes().to_vec();
+        b.extend([0; 12]);
+        b
+    })]
+    #[case::trailing_bytes({
+        let mut b = Vec::new();
+        RoaringTreemap::from_iter([1u64]).serialize_into(&mut b).unwrap();
+        b.push(7);
+        b
+    })]
+    fn malformed_bitmaps_are_refused_before_decoding(#[case] bitmap: Vec<u8>) {
+        let (descriptor, blob) = crafted_blob(&bitmap);
+        let (_dir, parent) = write(&descriptor, &blob);
+        let storage = SyncEngine::new().storage_handler();
+        let error = descriptor.read(storage, &parent).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("malformed deletion vector bitmap"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn row_indexes_checks_cardinality() {
+        let descriptor = DeletionVectorDescriptor {
+            cardinality: 3,
+            ..descriptor(None)
+        };
+        let (_dir, parent) = write(&descriptor, &fixture_blob());
+        let storage = SyncEngine::new().storage_handler();
+        let error = descriptor.row_indexes(storage, &parent).unwrap_err();
+        assert!(error.to_string().contains("cardinality 3"), "{error}");
     }
 }
