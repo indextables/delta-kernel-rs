@@ -149,6 +149,9 @@ pub mod column_trie;
 pub(crate) mod column_trie;
 pub mod kernel_predicates;
 #[cfg(test)]
+mod reference_check_tests;
+
+#[cfg(test)]
 pub(crate) mod unit_test_utils;
 #[cfg(feature = "internal-api")]
 pub mod utils;
@@ -749,6 +752,23 @@ pub trait StorageHandler: AsAny {
     /// If the file does not exist, this must return an `Err` with [`KernelError::FileNotFound`].
     fn head(&self, path: &Url) -> KernelResult<FileMeta>;
 
+    /// Checks a reference that table content makes to another object, before kernel opens it or
+    /// returns its resolved location.
+    ///
+    /// A table's log is untrusted input: its data-file, deletion-vector, and sidecar paths may
+    /// name objects outside the table. Kernel calls this hook on the [`Engine`]'s storage handler,
+    /// whichever handler then reads the object, with the reference's `kind`, the `raw` text the
+    /// log (or a connector-supplied hint) recorded, and the URL kernel `resolved` it to. An engine
+    /// that confines what a table may read returns an error to refuse the reference, and kernel
+    /// fails the operation with that error. The raw text lets the engine apply rules that the
+    /// resolved URL no longer shows, such as a `..` segment that URL normalization removed.
+    ///
+    /// The provided implementation accepts every reference.
+    fn check_reference(&self, kind: ReferenceKind, raw: &str, resolved: &Url) -> KernelResult<()> {
+        let _ = (kind, raw, resolved);
+        Ok(())
+    }
+
     /// Delete the file at the given path.
     ///
     /// This operation is idempotent: deleting a path that does not exist should return `Ok(())`.
@@ -1258,6 +1278,22 @@ pub trait ParquetHandler: AsAny {
         check_cancelled(cancellation_token.as_ref())?;
         self.read_parquet_footer(file)
     }
+}
+
+/// The kind of object a reference passed to [`StorageHandler::check_reference`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReferenceKind {
+    /// A data file named by an `add`, `remove`, or `cdc` action's `path`.
+    DataFile,
+    /// A checkpoint sidecar named by a `sidecar` action's `path`, resolved under
+    /// `_delta_log/_sidecars/`.
+    Sidecar,
+    /// A deletion vector stored with storage type `u`: a prefix and a Z85-encoded UUID, resolved
+    /// under the table root.
+    DeletionVectorRelative,
+    /// A deletion vector stored with storage type `p`: an absolute path.
+    DeletionVectorAbsolute,
 }
 
 /// The `Engine` trait encapsulates the functionality an engine or connector provides to operate
