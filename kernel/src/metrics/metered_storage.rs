@@ -173,6 +173,26 @@ impl StorageHandler for MeteredStorageHandler {
         self.inner.head(path)
     }
 
+    fn probe(&self, path: &Url) -> KernelResult<Option<FileMeta>> {
+        self.inner.probe(path)
+    }
+
+    fn list_from_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let inner = self.inner.list_from_shallow(path, end)?;
+        Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
+            operation_id,
+            inner,
+            StorageListCompleted::NAME,
+            start,
+        )))
+    }
+
     fn check_reference(
         &self,
         kind: crate::ReferenceKind,

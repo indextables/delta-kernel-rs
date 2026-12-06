@@ -106,6 +106,7 @@ pub mod expressions;
 mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;
+pub mod log_discovery;
 mod log_file;
 mod log_path;
 mod log_reader;
@@ -708,6 +709,50 @@ pub trait StorageHandler: AsAny {
     ///
     /// If the file does not exist, this must return an `Err` with [`KernelError::FileNotFound`].
     fn head(&self, path: &Url) -> KernelResult<FileMeta>;
+
+    /// Checks whether an object exists, returning its metadata, or `None` if it does not.
+    ///
+    /// Kernel uses this to find a Delta log file by name, for example a commit expected to follow
+    /// the last known version, without listing the log. An engine on a filesystem or object store
+    /// where a by-name check is cheaper than [`head`](Self::head) (a `stat`, or a GET whose body
+    /// the engine keeps for the following read) can override it.
+    ///
+    /// The provided implementation calls [`head`](Self::head) and maps
+    /// [`KernelError::FileNotFound`] to `None`.
+    fn probe(&self, path: &Url) -> KernelResult<Option<FileMeta>> {
+        match self.head(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(error) if matches!(error.without_backtrace(), KernelError::FileNotFound(_)) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Lists the files directly inside `path`'s directory whose names sort at or after `path`'s
+    /// file name and before `end`'s, in lexicographic order.
+    ///
+    /// Unlike [`list_from`](Self::list_from), the listing never descends into subdirectories, so
+    /// a Delta log listing never pages through `_sidecars/` or `_staged_commits/`. The provided
+    /// implementation filters [`list_from`](Self::list_from) to immediate children; an engine whose
+    /// store supports a delimiter can override it to skip subdirectories at the source.
+    fn list_from_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        let directory = path.join(".")?;
+        let files = self.list_from(path, end)?;
+        Ok(Box::new(files.filter(move |file| {
+            match file {
+                Ok(file) => file
+                    .location
+                    .join(".")
+                    .is_ok_and(|parent| parent == directory),
+                Err(_) => true,
+            }
+        })))
+    }
 
     /// Checks a reference that table content makes to another object, before kernel opens it or
     /// returns its resolved location.
