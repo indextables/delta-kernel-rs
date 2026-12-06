@@ -31,8 +31,13 @@ use crate::{
     Version,
 };
 
+mod reconcile;
 #[cfg(test)]
 mod tests;
+
+pub use reconcile::{
+    FileAction, FileActionReconciler, LogStateFold, PartitionTuple, PathChange, RemoveFacts,
+};
 
 /// Which sidecars a checkpoint read reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
