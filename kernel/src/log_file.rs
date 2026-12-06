@@ -107,6 +107,17 @@ impl LogFile {
         })
     }
 
+    /// Creates a log file from a listed file kernel already parsed.
+    pub(crate) fn from_parts(file: FileMeta, kind: LogFileKind, version: Version) -> Self {
+        Self {
+            location: file.location,
+            kind,
+            version,
+            size: Some(file.size),
+            last_modified: Some(file.last_modified),
+        }
+    }
+
     /// Creates a log file from a listed or probed [`FileMeta`], keeping its size and modification
     /// time.
     ///
