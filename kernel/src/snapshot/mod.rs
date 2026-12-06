@@ -92,6 +92,8 @@ mod cancellation_tests;
 #[cfg(test)]
 mod crc_write_tests;
 mod hint;
+#[cfg(test)]
+mod hint_files_tests;
 mod incremental;
 mod reader;
 mod snapshot_crc;
@@ -100,9 +102,7 @@ mod tracing_tests;
 #[doc(hidden)]
 pub use builder::{FromSnapshot, FromTableRoot};
 pub use builder::{IncrementalReplay, IncrementalSnapshotBuilder, SnapshotBuilder};
-#[allow(unused_imports)]
-#[internal_api]
-pub(crate) use hint::{PublicationWatermark, SnapshotHint, SnapshotHintFreshness};
+pub use hint::{PublicationWatermark, SnapshotHint, SnapshotHintFreshness};
 pub use reader::SnapshotReader;
 use snapshot_crc::SnapshotCrc;
 
@@ -822,9 +822,7 @@ impl Snapshot {
     /// Rebuild it with [`SnapshotBuilder::with_snapshot_hint`] for the same table root.
     ///
     /// Original commit and compaction paths are retained together.
-    #[internal_api]
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn to_snapshot_hint(&self) -> KernelResult<SnapshotHint> {
+    pub fn to_snapshot_hint(&self) -> KernelResult<SnapshotHint> {
         SnapshotHint::from_snapshot(self)
     }
 
