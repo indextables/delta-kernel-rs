@@ -677,6 +677,50 @@ pub trait StorageHandler: AsAny {
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
     }
 
+    /// Checks whether an object exists, returning its metadata, or `None` if it does not.
+    ///
+    /// Kernel uses this to find a Delta log file by name, for example a commit expected to follow
+    /// the last known version, without listing the log. An engine on a filesystem or object store
+    /// where a by-name check is cheaper than [`head`](Self::head) (a `stat`, or a GET whose body
+    /// the engine keeps for the following read) can override it.
+    ///
+    /// The provided implementation calls [`head`](Self::head) and maps
+    /// [`KernelError::FileNotFound`] to `None`.
+    fn probe(&self, path: &Url) -> KernelResult<Option<FileMeta>> {
+        match self.head(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(error) if matches!(error.without_backtrace(), KernelError::FileNotFound(_)) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Lists the files directly inside `path`'s directory whose full paths sort after
+    /// `path` and before `end`, in lexicographic order, as [`list_from`](Self::list_from) does.
+    ///
+    /// Unlike [`list_from`](Self::list_from), the listing never descends into subdirectories, so
+    /// a Delta log listing never pages through `_sidecars/` or `_staged_commits/`. The provided
+    /// implementation filters [`list_from`](Self::list_from) to immediate children; an engine whose
+    /// store supports a delimiter can override it to skip subdirectories at the source.
+    fn list_from_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        let directory = path.join(".")?;
+        let files = self.list_from(path, end)?;
+        Ok(Box::new(files.filter(move |file| {
+            match file {
+                Ok(file) => file
+                    .location
+                    .join(".")
+                    .is_ok_and(|parent| parent == directory),
+                Err(_) => true,
+            }
+        })))
+    }
+
     /// Read data specified by the start and end offset from the file.
     ///
     /// If a file does not exist, its result must be an `Err` with [`KernelError::FileNotFound`].
@@ -1417,5 +1461,50 @@ mod tests {
                     .contains("exceeds i64::MAX")
             ),
         }
+    }
+
+    #[test]
+    fn provided_probe_maps_not_found_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.json"), b"0123456789").unwrap();
+        let root = Url::from_directory_path(dir.path()).unwrap();
+        let storage = crate::engine::sync::SyncEngine::new().storage_handler();
+        let found = storage.probe(&root.join("a.json").unwrap()).unwrap();
+        assert_eq!(found.map(|file| file.size), Some(10));
+        assert_eq!(storage.probe(&root.join("b.json").unwrap()).unwrap(), None);
+    }
+
+    #[test]
+    fn provided_list_from_shallow_skips_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("_sidecars")).unwrap();
+        for name in ["0.json", "1.json", "2.json", "_sidecars/a.parquet"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let root = Url::from_directory_path(dir.path()).unwrap();
+        let storage = crate::engine::sync::SyncEngine::new().storage_handler();
+        let deep: Vec<_> = storage
+            .list_from(&root.join("1.json").unwrap(), None)
+            .unwrap()
+            .map(|file| file.unwrap().location)
+            .collect();
+        assert!(
+            deep.iter()
+                .any(|url| url.path().ends_with("_sidecars/a.parquet"))
+        );
+        let names: Vec<_> = storage
+            .list_from_shallow(&root.join("1.json").unwrap(), None)
+            .unwrap()
+            .map(|file| {
+                file.unwrap()
+                    .location
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, ["2.json"]);
     }
 }
