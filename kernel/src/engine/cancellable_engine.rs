@@ -169,6 +169,16 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
             -> KernelResult<Bytes>;
     }
 
+    /// Checks a reference without applying read cancellation.
+    fn check_reference(
+        &self,
+        kind: crate::ReferenceKind,
+        raw: &str,
+        resolved: &Url,
+    ) -> KernelResult<()> {
+        self.inner.check_reference(kind, raw, resolved)
+    }
+
     /// Returns file metadata after checking the default token for cancellation.
     ///
     /// `StorageHandler::head` accepts no cancellation token, so this wrapper cannot
