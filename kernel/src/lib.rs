@@ -123,6 +123,7 @@ pub mod table_changes;
 pub mod table_configuration;
 pub mod table_features;
 pub mod table_properties;
+mod table_root;
 pub mod transaction;
 pub mod transforms;
 pub(crate) mod uri_reference;
@@ -130,6 +131,7 @@ pub(crate) mod uri_reference;
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
+pub use table_root::TableRoot;
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.
 #[cfg(feature = "test-utils")]
