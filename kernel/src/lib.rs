@@ -107,6 +107,7 @@ pub mod expressions;
 mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;
+mod log_file;
 mod log_path;
 mod log_reader;
 pub mod metrics;
@@ -129,6 +130,7 @@ pub mod transforms;
 pub(crate) mod uri_reference;
 
 pub use crc::{FileSizeHistogram, FileStats};
+pub use log_file::{LogFile, LogFileKind, LogFileSet};
 pub use log_path::LogPath;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 pub use table_root::TableRoot;
