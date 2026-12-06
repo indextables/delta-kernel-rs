@@ -31,8 +31,10 @@ use crate::{
     Version,
 };
 
+mod fold;
 #[cfg(test)]
 mod tests;
+pub use fold::LogStateFold;
 
 /// Which sidecars a checkpoint read reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
