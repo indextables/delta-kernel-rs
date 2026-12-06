@@ -110,6 +110,7 @@ pub mod incremental_scan;
 mod log_compaction;
 pub mod log_discovery;
 mod log_file;
+pub mod log_file_actions;
 mod log_path;
 pub mod metrics;
 pub(crate) mod mumbling;
