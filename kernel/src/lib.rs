@@ -917,6 +917,37 @@ pub trait JsonHandler: AsAny {
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
     }
 
+    /// Read and parse Delta log JSON files, some of whose sizes may be unknown.
+    ///
+    /// This has the ordering and batching contract of [`read_json_files`]. Kernel reads log JSON
+    /// that a connector named without listing (a commit found by name, for example) through this
+    /// method, so that a file of unknown size never reaches an engine as a [`FileMeta`].
+    ///
+    /// The provided implementation passes the files to [`read_json_files`] when every size is
+    /// known, and otherwise fails with [`KernelError::Unsupported`] naming the first file of
+    /// unknown size. An engine that can read a file without knowing its length overrides it.
+    ///
+    /// [`read_json_files`]: Self::read_json_files
+    fn read_json_log_files(
+        &self,
+        files: &[LogFile],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let files: Vec<FileMeta> = files
+            .iter()
+            .map(|file| {
+                file.to_file_meta().ok_or_else(|| {
+                    KernelError::unsupported(format!(
+                        "this engine cannot read log file {} of unknown size",
+                        file.location()
+                    ))
+                })
+            })
+            .collect::<KernelResult<_>>()?;
+        self.read_json_files(&files, physical_schema, predicate)
+    }
+
     /// Atomically (!) write a single JSON file. Each selected row of the input data must be
     /// written as a new JSON object appended to the file; rows not selected by a batch's
     /// selection vector (see [`FilteredEngineData`]) must not be written.

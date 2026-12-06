@@ -2,8 +2,10 @@
 //!
 //! These types let a connector and kernel exchange the files of a table's log without a
 //! [`Snapshot`](crate::Snapshot). A file's size is optional: a connector that discovers a commit by
-//! name, without listing, may not know it. Such a file has no [`FileMeta`], whose size is
-//! mandatory: [`LogFile::to_file_meta`] returns `None` for it.
+//! name, without listing, may not know it. Kernel never hands such a file to an engine handler as a
+//! [`FileMeta`], whose size is mandatory; see [`JsonHandler::read_json_log_files`].
+//!
+//! [`JsonHandler::read_json_log_files`]: crate::JsonHandler::read_json_log_files
 
 use url::Url;
 
@@ -531,5 +533,40 @@ mod tests {
         let set = LogFileSet::try_new(vec![], vec![commit(8), commit(9)]).unwrap();
         assert_eq!(set.checkpoint_version(), None);
         assert_eq!(set.version(), Some(9));
+    }
+
+    #[test]
+    fn read_json_log_files_default_reads_known_sizes_and_refuses_unknown() -> KernelResult<()> {
+        use itertools::Itertools as _;
+
+        use crate::Engine as _;
+        use crate::engine::sync::SyncEngine;
+        use crate::unit_test_utils::resolve_test_table_path;
+
+        let (path, _tempdir) = resolve_test_table_path("table-with-dv-small")?;
+        let commit_path = path.join("_delta_log/00000000000000000000.json");
+        let commit_url = Url::from_file_path(&commit_path).unwrap();
+        let size = std::fs::metadata(&commit_path)?.len();
+        let schema = crate::actions::get_commit_schema().clone();
+        let engine = SyncEngine::new();
+
+        let known = LogFile::try_new(commit_url.clone(), Some(size))?;
+        let rows: usize = engine
+            .json_handler()
+            .read_json_log_files(&[known], schema.clone(), None)?
+            .map_ok(|batch| batch.len())
+            .sum::<KernelResult<usize>>()?;
+        assert!(rows > 0);
+
+        let unknown = LogFile::try_new(commit_url, None)?;
+        let result = engine
+            .json_handler()
+            .read_json_log_files(&[unknown], schema, None);
+        assert!(
+            matches!(result, Err(KernelError::Unsupported(ref msg)) if msg.contains("unknown size")),
+            "{:?}",
+            result.err()
+        );
+        Ok(())
     }
 }
