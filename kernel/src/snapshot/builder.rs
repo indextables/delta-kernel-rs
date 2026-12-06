@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use delta_kernel_derive::internal_api;
 use tracing::{debug, info, instrument};
 
 use crate::cancellation::CancellationTokenRef;
@@ -186,9 +185,7 @@ impl SnapshotBuilder<FromTableRoot> {
     /// [`KernelError::InvalidTableLocation`].
     /// Hints that omit original commits on adaptive metadata tables return
     /// [`KernelError::Unsupported`].
-    #[allow(dead_code)]
-    #[internal_api]
-    pub(crate) fn with_snapshot_hint(mut self, hint: impl Into<Box<SnapshotHint>>) -> Self {
+    pub fn with_snapshot_hint(mut self, hint: impl Into<Box<SnapshotHint>>) -> Self {
         self.snapshot_hint = Some(hint.into());
         self
     }
