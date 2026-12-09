@@ -39,6 +39,8 @@ use crate::checkpoint::{
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::commit_range::TableState;
 use crate::committer::{Committer, PublishMetadata};
 use crate::crc::{
     Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
@@ -50,7 +52,7 @@ use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::log_segment::LastManifestCommitResolution;
+use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
 use crate::log_segment::{
     DomainMetadataMap, LogSegment, PmResolution, scan_domain_metadata_actions,
 };
@@ -325,11 +327,21 @@ impl Snapshot {
                 || log_segment.has_complete_original_commits(),
             KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
         );
-        Ok(SnapshotCrc::try_new(
+        let validated = SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
             log_segment.checkpoint_version,
-        )?)
+        )?;
+        // CRC replay cannot see file changes that a commit records only in the adaptive metadata
+        // tree, so a load-only table never keeps a CRC.
+        if table_configuration.ensure_no_load_only_features().is_err() {
+            return Ok(SnapshotCrc::try_new(
+                None,
+                table_configuration.version(),
+                log_segment.checkpoint_version,
+            )?);
+        }
+        Ok(validated)
     }
 
     /// `captured_checkpoint_action` is the latest checkpoint action when the build already has it
@@ -510,7 +522,7 @@ impl Snapshot {
                 self.table_root(),
                 schema.clone(),
                 schema,
-                None,
+                CheckpointReadOptions::default(),
                 None,
             )?;
             return Ok(result.actions);
@@ -530,6 +542,11 @@ impl Snapshot {
         incremental_replay: IncrementalReplay,
         built_as_latest: bool,
     ) -> Result<Self> {
+        let first_without_base = log_segment.first_commit_without_replay_base();
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        if first_without_base.is_some() {
+            return Err(KernelError::MissingVersion(0).into());
+        }
         let PreparedSnapshot {
             table_configuration,
             crc,
@@ -546,7 +563,7 @@ impl Snapshot {
             built_as_latest,
         )?;
 
-        Ok(Self::new_with_validated_crc(
+        let snapshot = Self::new_with_validated_crc(
             log_segment,
             table_configuration,
             crc,
@@ -556,7 +573,20 @@ impl Snapshot {
             captured_checkpoint_action,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
-        ))
+        );
+        // A manifest commit can contain the checkpoint even when there is no checkpoint file.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(first) = first_without_base
+            && !snapshot
+                .latest_checkpoint_action(engine)?
+                .is_some_and(|action| {
+                    Version::try_from(action.version())
+                        .is_ok_and(|v| (first - 1..=snapshot.version()).contains(&v))
+                })
+        {
+            return Err(KernelError::MissingVersion(0).into());
+        }
+        Ok(snapshot)
     }
 
     #[instrument(name = "try_new_from_log_segment", skip_all, fields(path = %location, enable_call_frame, version = log_segment.end_version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""), incremental_replay = ?incremental_replay, built_as_latest = built_as_latest))]
@@ -650,6 +680,9 @@ impl Snapshot {
         };
         let (metadata, protocol) = match (metadata, protocol) {
             (Some(metadata), Some(protocol)) => (metadata, protocol),
+            _ if log_segment.first_commit_without_replay_base().is_some() => {
+                return fail(KernelError::MissingVersion(0));
+            }
             (None, Some(_)) => return fail(KernelError::MissingMetadata),
             (Some(_), None) => return fail(KernelError::MissingProtocol),
             (None, None) => return fail(KernelError::MissingMetadataAndProtocol),
@@ -982,6 +1015,14 @@ impl Snapshot {
     /// a string.
     pub fn generated_columns(&self) -> KernelResult<Vec<GeneratedColumn>> {
         self.table_configuration().generated_columns()
+    }
+
+    /// The state of this snapshot's table as of the snapshot's version, which
+    /// [`CommitRange::commit_summaries`](crate::commit_range::CommitRange::commit_summaries)
+    /// takes as the state before a range.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub fn table_state(&self) -> TableState {
+        TableState::new(self.version(), Arc::new(self.table_configuration().clone()))
     }
 
     /// Returns the protocol-derived table properties as a map of key-value pairs.
@@ -1423,7 +1464,8 @@ impl Snapshot {
 
     /// Returns file-level statistics, or `None` if this snapshot has no CRC at its version (none
     /// resolved, or the resolved CRC is stale), or its CRC does not have `Complete` file stats.
-    /// Performs no I/O.
+    /// Also returns `None` for adaptive metadata and Iceberg-native V4 tables, whose CRC can miss
+    /// file changes. Performs no I/O.
     pub fn get_file_stats_if_present(&self) -> Option<FileStats> {
         self.crc_at_version()
             .and_then(|crc| crc.file_stats().cloned())
@@ -1705,6 +1747,7 @@ impl Snapshot {
         start_version: Version,
         end_version: Version,
     ) -> KernelResult<LogCompactionWriter> {
+        self.table_configuration().ensure_no_load_only_features()?;
         LogCompactionWriter::try_new(self, start_version, end_version)
     }
 
@@ -2225,6 +2268,7 @@ impl Snapshot {
         committer: &dyn Committer,
     ) -> Result<SnapshotRef> {
         // TODO(#3929): Emit metrics for commits submitted, metadata lookups, duration, and outcome.
+        self.table_configuration().ensure_no_load_only_features()?;
         let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
 
         let max_published_version = if unpublished_catalog_commits.is_empty() {
