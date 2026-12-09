@@ -112,6 +112,7 @@ mod log_file;
 pub mod log_file_actions;
 mod log_path;
 mod log_reader;
+pub mod log_state_replay;
 pub mod metrics;
 pub(crate) mod mumbling;
 pub mod partition;
