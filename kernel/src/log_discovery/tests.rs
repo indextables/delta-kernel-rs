@@ -294,33 +294,36 @@ fn missing_hinted_checkpoint_recovers_an_older_one(
     }
     let (engine, _) = table.engine();
 
-    let fail = table.discovery().run(engine.as_ref());
+    let fail = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::ReadLastCheckpoint {
+            on_missing: MissingHintedCheckpoint::Fail,
+        })
+        .run(engine.as_ref());
     assert!(
         matches!(fail, Err(KernelError::InvalidCheckpoint(_))),
         "{fail:?}"
     );
 
-    let found = table
-        .discovery()
-        .with_checkpoint_source(CheckpointSource::ReadLastCheckpoint {
-            on_missing: MissingHintedCheckpoint::RecoverOlder,
-        })
-        .run(engine.as_ref())
-        .unwrap();
+    // Recovery is the default.
+    let found = table.discovery().run(engine.as_ref()).unwrap();
     assert_eq!(found.files.checkpoint_version(), expected_checkpoint);
     assert_eq!(versions(found.files.commits()), expected_commits);
     assert_eq!(found.latest, 6);
 }
 
 #[test]
-fn by_name_discovery_recovers_a_missing_hinted_checkpoint_when_asked() {
+fn by_name_discovery_recovers_a_missing_hinted_checkpoint_by_default() {
     let table = Table::new();
     table.commits(0..=6).checkpoint(2).hint(4);
     let (engine, _) = table.engine();
 
-    // Taken by name: the missing checkpoint is found only when it is read.
+    // Under `Fail`, the hinted checkpoint is taken by name: its absence is found only when read.
     let found = table
         .discovery()
+        .with_checkpoint_source(CheckpointSource::ReadLastCheckpoint {
+            on_missing: MissingHintedCheckpoint::Fail,
+        })
         .with_commit_discovery(probe(4, ProbeStop::UntilNotFound))
         .run(engine.as_ref())
         .unwrap();
@@ -328,9 +331,6 @@ fn by_name_discovery_recovers_a_missing_hinted_checkpoint_when_asked() {
 
     let found = table
         .discovery()
-        .with_checkpoint_source(CheckpointSource::ReadLastCheckpoint {
-            on_missing: MissingHintedCheckpoint::RecoverOlder,
-        })
         .with_commit_discovery(probe(2, ProbeStop::UntilNotFound))
         .run(engine.as_ref())
         .unwrap();
@@ -483,6 +483,9 @@ fn hinted_checkpoint_is_named_from_the_hint() {
 
     let found = table
         .discovery()
+        .with_checkpoint_source(CheckpointSource::ReadLastCheckpoint {
+            on_missing: MissingHintedCheckpoint::Fail,
+        })
         .with_commit_discovery(CommitDiscovery::Known {
             from: 5,
             through: 6,
@@ -501,7 +504,9 @@ fn hinted_checkpoint_is_named_from_the_hint() {
         }
     );
     assert_eq!(versions(found.files.commits()), [5, 6]);
-    assert_eq!(requests.lock().unwrap().reads, ["_last_checkpoint"]);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.reads, ["_last_checkpoint"]);
+    assert!(requests.probes.is_empty());
 }
 
 // === Storage handler defaults ===
