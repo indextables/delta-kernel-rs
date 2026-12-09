@@ -46,12 +46,15 @@ pub enum CheckpointSource {
 /// What [`LogDiscovery`] does when the checkpoint named by `_last_checkpoint` does not exist.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MissingHintedCheckpoint {
-    /// Fail with [`KernelError::InvalidCheckpoint`], as a snapshot build does.
-    #[default]
-    Fail,
     /// Start from the newest complete checkpoint below the hinted version, or from version 0 when
-    /// there is none, as delta-spark recovers.
+    /// there is none, with the backward search a snapshot build uses. Discovery by name probes
+    /// each hinted checkpoint part to find out whether it exists.
+    #[default]
     RecoverOlder,
+    /// Fail with [`KernelError::InvalidCheckpoint`] when a listing finds no hinted checkpoint.
+    /// Discovery by name takes the hinted parts without checking that they exist, so a missing
+    /// part is found only when it is read.
+    Fail,
 }
 
 /// How [`LogDiscovery`] finds the commits after its checkpoint.
@@ -127,8 +130,8 @@ pub struct DiscoveredLog {
 
 /// Finds a table's log files without building a snapshot.
 ///
-/// By default discovery reads `_last_checkpoint`, fails if the checkpoint it names is missing, and
-/// lists the commits after it, as a snapshot build does.
+/// By default discovery reads `_last_checkpoint`, recovers an older checkpoint if the one it names
+/// is missing, and lists the commits after it, as a snapshot build does.
 ///
 /// # Example
 ///
@@ -163,7 +166,7 @@ impl LogDiscovery {
         Self {
             root,
             checkpoint: CheckpointSource::ReadLastCheckpoint {
-                on_missing: MissingHintedCheckpoint::Fail,
+                on_missing: MissingHintedCheckpoint::RecoverOlder,
             },
             commits: CommitDiscovery::List,
             original_from: None,
@@ -284,21 +287,33 @@ impl LogDiscovery {
                         hint_version = hint.version,
                         "_last_checkpoint names a missing checkpoint; recovering an older one"
                     );
-                    let older = recover_older(storage.as_ref(), log_root, hint.version, self.end)?;
-                    recovered_from = Some(older);
+                    let target = self
+                        .end
+                        .or_else(|| segment.latest_snapshot_version())
+                        .ok_or_else(|| {
+                            KernelError::invalid_checkpoint(
+                                "Had a _last_checkpoint hint but didn't find any checkpoints",
+                            )
+                        })?;
+                    recovered_from = Some(LogSegmentFiles::list_checkpoint_windows(
+                        storage.as_ref(),
+                        log_root,
+                        vec![],
+                        target,
+                        Some(hint.version),
+                    )?);
                 }
             }
         }
-        let (checkpoint_parts, commits, all_listed) = match recovered_from {
-            Some((segment, all)) => (
-                segment.checkpoint_parts,
+        // The listing from `list_start` covers every original commit; recovery only moves the
+        // checkpoint the files start from.
+        let all_listed = listed;
+        let (checkpoint_parts, commits) = match recovered_from {
+            Some(recovered) => (recovered.checkpoint_parts, recovered.ascending_commit_files),
+            None => (
+                std::mem::take(&mut segment.checkpoint_parts),
                 segment.ascending_commit_files,
-                all,
             ),
-            None => {
-                let parts = std::mem::take(&mut segment.checkpoint_parts);
-                (parts, segment.ascending_commit_files, listed)
-            }
         };
         let checkpoint_parts = match known_parts {
             Some(parts) => parts,
@@ -479,8 +494,8 @@ impl LogDiscovery {
 
     // === Helpers ===
 
-    /// The checkpoint for discovery by name: known parts, or the parts the hint names (probed only
-    /// when a missing one must be recovered from).
+    /// The checkpoint for discovery by name: known parts, or the parts the hint names (probed under
+    /// [`MissingHintedCheckpoint::RecoverOlder`], so a missing one can be recovered from).
     fn named_checkpoint(&self, engine: &dyn Engine, log_root: &Url) -> KernelResult<Vec<LogFile>> {
         match &self.checkpoint {
             CheckpointSource::Known(parts) => Ok(parts.clone()),
@@ -501,8 +516,13 @@ impl LogDiscovery {
                     match storage.probe(part.location())? {
                         Some(meta) => present.push(LogFile::from_file_meta(meta)?),
                         None => {
-                            let (segment, _) =
-                                recover_older(storage.as_ref(), log_root, hint.version, self.end)?;
+                            let segment = LogSegmentFiles::list_checkpoint_windows(
+                                storage.as_ref(),
+                                log_root,
+                                vec![],
+                                hint.version,
+                                Some(hint.version),
+                            )?;
                             return Ok(segment
                                 .checkpoint_parts
                                 .into_iter()
@@ -545,6 +565,7 @@ impl LogDiscovery {
 /// Reads `_last_checkpoint`, returning `None` when it is missing or unusable.
 fn read_hint(engine: &dyn Engine, log_root: &Url) -> KernelResult<Option<LastCheckpointHint>> {
     let context = SnapshotLoadMetricContext {
+        build_span: tracing::Span::none(),
         operation_id: MetricId::new(),
         correlation_id: None,
         is_catalog_managed: false,
@@ -582,35 +603,6 @@ fn hinted_parts(
             Ok(vec![LogFile::try_new(log_root.join(&name)?, size)?])
         }
     }
-}
-
-/// Finds the newest complete checkpoint below `hinted` (or none) and lists from it, returning the
-/// selected files and every file listed from it.
-fn recover_older(
-    storage: &dyn crate::StorageHandler,
-    log_root: &Url,
-    hinted: Version,
-    end: Option<Version>,
-) -> KernelResult<(LogSegmentFiles, Vec<ParsedLogPath>)> {
-    let below = match hinted.checked_sub(1) {
-        Some(below) => {
-            LogSegmentFiles::list_with_backward_checkpoint_scan(storage, log_root, vec![], below)?
-        }
-        None => LogSegmentFiles::default(),
-    };
-    let start = below
-        .checkpoint_parts
-        .first()
-        .map_or(0, |part| part.version);
-    let listed = list_shallow(storage, log_root, start, end)?;
-    let segment = LogSegmentFiles::build_log_segment_files(
-        listed.iter().cloned().map(Ok),
-        vec![],
-        start,
-        end,
-        CheckpointHandling::Adopt,
-    )?;
-    Ok((segment, listed))
 }
 
 /// Lists the log's versioned files from `start` through `end` without descending into its
