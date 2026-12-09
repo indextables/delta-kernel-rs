@@ -358,9 +358,13 @@ fn validate_checkpoint_parts(parts: &[LogFile]) -> KernelResult<Option<SelectedC
 
 #[cfg(test)]
 mod tests {
+    use itertools::Itertools as _;
     use rstest::rstest;
 
     use super::*;
+    use crate::Engine as _;
+    use crate::engine::sync::SyncEngine;
+    use crate::unit_test_utils::resolve_test_table_path;
 
     const LOG: &str = "s3://bucket/table/_delta_log/";
     const UUID: &str = "3a0d65cd-4a56-49a8-937b-95f9e3ee90e5";
@@ -537,12 +541,6 @@ mod tests {
 
     #[test]
     fn read_json_log_files_default_reads_known_sizes_and_refuses_unknown() -> KernelResult<()> {
-        use itertools::Itertools as _;
-
-        use crate::Engine as _;
-        use crate::engine::sync::SyncEngine;
-        use crate::unit_test_utils::resolve_test_table_path;
-
         let (path, _tempdir) = resolve_test_table_path("table-with-dv-small")?;
         let commit_path = path.join("_delta_log/00000000000000000000.json");
         let commit_url = Url::from_file_path(&commit_path).unwrap();
