@@ -795,7 +795,7 @@ impl LogSegmentFiles {
         fields(enable_call_frame, end = end_version, hint = hint_version),
         err
     )]
-    fn list_checkpoint_windows(
+    pub(crate) fn list_checkpoint_windows(
         storage: &dyn StorageHandler,
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
