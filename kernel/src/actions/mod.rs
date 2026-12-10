@@ -399,6 +399,31 @@ impl Metadata {
         }
     }
 
+    /// Builds the metadata of a table from its recorded fields: a `parquet`-format table with no
+    /// name, description or creation time.
+    ///
+    /// Like a `metaData` action read from the log, the result is not validated here;
+    /// [`TableConfiguration::try_new`] validates it.
+    ///
+    /// [`TableConfiguration::try_new`]: crate::table_configuration::TableConfiguration::try_new
+    pub fn from_table_fields(
+        id: String,
+        schema_string: String,
+        partition_columns: Vec<String>,
+        configuration: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            id,
+            name: None,
+            description: None,
+            format: Format::default(),
+            schema_string: Arc::new(schema_string),
+            partition_columns,
+            created_time: None,
+            configuration,
+        }
+    }
+
     /// Create a new [`Metadata`] instances.
     ///
     /// # Errors
@@ -488,8 +513,8 @@ impl Metadata {
         &self.format.options
     }
 
-    #[internal_api]
-    pub(crate) fn schema_string(&self) -> &String {
+    /// The table schema's JSON (`metaData.schemaString`), as recorded.
+    pub fn schema_string(&self) -> &String {
         &self.schema_string
     }
 
@@ -718,6 +743,64 @@ impl ReaderProtocol {
     /// The reader features, present exactly when the minimum reader version is 3.
     pub fn reader_features(&self) -> Option<&[TableFeature]> {
         self.reader_features.as_deref()
+    }
+}
+
+/// A `protocol` action body as read, before validation.
+///
+/// A reader that applies its own refusals before kernel's (for example, a reader version it does
+/// not support, reported as unsupported rather than malformed) needs the action's fields as
+/// written. Deserializing a `RawProtocol` applies no protocol rule; only the members' types are
+/// checked and the two versions are required. [`RawProtocol::validate`] applies
+/// [`Protocol`]'s rules.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawProtocol {
+    /// The action's `minReaderVersion`.
+    pub min_reader_version: i32,
+    /// The action's `minWriterVersion`.
+    pub min_writer_version: i32,
+    /// The action's `readerFeatures`, as written.
+    pub reader_features: Option<Vec<String>>,
+    /// The action's `writerFeatures`, as written.
+    pub writer_features: Option<Vec<String>>,
+}
+
+impl RawProtocol {
+    /// Validates these facts as a [`Protocol`], by the rules a log replay applies to a
+    /// `protocol` action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::InvalidProtocol`] when a rule fails.
+    pub fn validate(&self) -> KernelResult<Protocol> {
+        Protocol::try_new(
+            self.min_reader_version,
+            self.min_writer_version,
+            self.reader_features.clone(),
+            self.writer_features.clone(),
+        )
+    }
+}
+
+/// The reader half of a [`RawProtocol`]: the minimum reader version and reader features as read,
+/// before validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawReaderProtocol {
+    /// The action's `minReaderVersion`.
+    pub min_reader_version: i32,
+    /// The action's `readerFeatures`, as written.
+    pub reader_features: Option<Vec<String>>,
+}
+
+impl RawReaderProtocol {
+    /// Validates these facts as a [`ReaderProtocol`] (see [`ReaderProtocol::try_new`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::InvalidProtocol`] when a rule fails.
+    pub fn validate(&self) -> KernelResult<ReaderProtocol> {
+        ReaderProtocol::try_new(self.min_reader_version, self.reader_features.clone())
     }
 }
 
@@ -2274,6 +2357,97 @@ fn schema_decode_error(error: serde_json::Error) -> Error {
         .into()
     } else {
         KernelError::from(error).into()
+    }
+}
+
+#[cfg(test)]
+mod raw_facts_tests {
+    use super::*;
+    use crate::table_configuration::TableConfiguration;
+
+    #[test]
+    fn raw_protocol_deserializes_what_validation_refuses() {
+        let raw: RawProtocol = serde_json::from_str(
+            r#"{"minReaderVersion":3,"minWriterVersion":7,"writerFeatures":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            raw,
+            RawProtocol {
+                min_reader_version: 3,
+                min_writer_version: 7,
+                reader_features: None,
+                writer_features: Some(vec![]),
+            }
+        );
+        assert!(matches!(
+            raw.validate(),
+            Err(KernelError::InvalidProtocol(_))
+        ));
+        let negative: RawProtocol =
+            serde_json::from_str(r#"{"minReaderVersion":-1,"minWriterVersion":2}"#).unwrap();
+        assert_eq!(negative.min_reader_version, -1);
+        assert!(serde_json::from_str::<RawProtocol>(r#"{"minWriterVersion":2}"#).is_err());
+    }
+
+    #[test]
+    fn raw_protocol_validates_as_protocol_try_new() {
+        let raw = RawProtocol {
+            min_reader_version: 3,
+            min_writer_version: 7,
+            reader_features: Some(vec!["deletionVectors".into()]),
+            writer_features: Some(vec!["deletionVectors".into()]),
+        };
+        let expected =
+            Protocol::try_new(3, 7, Some(["deletionVectors"]), Some(["deletionVectors"])).unwrap();
+        assert_eq!(raw.validate().unwrap(), expected);
+    }
+
+    #[test]
+    fn raw_reader_protocol_validates_as_reader_protocol_try_new() {
+        let raw = RawReaderProtocol {
+            min_reader_version: 3,
+            reader_features: None,
+        };
+        assert!(matches!(
+            raw.validate(),
+            Err(KernelError::InvalidProtocol(_))
+        ));
+        let raw = RawReaderProtocol {
+            min_reader_version: 1,
+            reader_features: None,
+        };
+        assert_eq!(raw.validate().unwrap().min_reader_version(), 1);
+    }
+
+    #[test]
+    fn metadata_from_table_fields_round_trips_through_table_configuration() {
+        let schema = r#"{"type":"struct","fields":[{"name":"a","type":"long","nullable":true,"metadata":{}},{"name":"p","type":"string","nullable":true,"metadata":{}}]}"#;
+        let configuration = HashMap::from([("k".to_string(), "v".to_string())]);
+        let metadata = Metadata::from_table_fields(
+            "id-1".into(),
+            schema.into(),
+            vec!["p".into()],
+            configuration.clone(),
+        );
+        assert_eq!(metadata.id(), "id-1");
+        assert_eq!(metadata.schema_string().as_str(), schema);
+        assert_eq!(metadata.partition_columns(), ["p".to_string()]);
+        assert_eq!(metadata.configuration(), &configuration);
+        assert_eq!(metadata.format_provider(), "parquet");
+        assert_eq!(metadata.name(), None);
+        // The serde form carries `format`, so it deserializes back.
+        let json = serde_json::to_string(&metadata).unwrap();
+        let back: Metadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, metadata);
+
+        let protocol = Protocol::try_new_legacy(1, 2).unwrap();
+        let root = url::Url::parse("memory:///t/").unwrap();
+        let config = TableConfiguration::try_new(metadata.clone(), protocol, root, 0).unwrap();
+        assert_eq!(
+            config.logical_schema(),
+            Arc::new(metadata.parse_schema().unwrap())
+        );
     }
 }
 

@@ -102,6 +102,12 @@ fn commit_read_reports_facts_before_batches_and_borrowed_actions() {
     assert_eq!(add.partition_values, Some(vec![]));
     assert_eq!(per_version.len(), 1);
     assert!(per_version[0].protocol.is_some() && per_version[0].metadata.is_some());
+    // The action reader carries the protocol as read, validated only on request.
+    let raw = per_version[0].protocol.as_ref().unwrap();
+    assert_eq!(
+        raw.validate().unwrap().min_reader_version(),
+        raw.min_reader_version
+    );
 
     // The deletion vector commit removes the file and re-adds it with a vector.
     let read = reader

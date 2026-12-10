@@ -151,7 +151,11 @@ fn replay_reads_newest_first_and_stops_when_answered(
         let (version, protocol) = state.reader_protocol.unwrap();
         assert_eq!(version, 2);
         assert_eq!(
-            protocol.reader_features(),
+            protocol.reader_features,
+            Some(vec!["deletionVectors".to_string()])
+        );
+        assert_eq!(
+            protocol.validate().unwrap().reader_features(),
             Some([TableFeature::DeletionVectors].as_slice())
         );
     } else {
@@ -176,7 +180,7 @@ fn replay_honors_upto() {
 }
 
 #[test]
-fn invalid_reader_facts_are_refused() {
+fn invalid_reader_facts_are_returned_unvalidated() {
     let mut table = Table::new();
     table.commit(&[serde_json::json!({"protocol": {
         "minReaderVersion": 3, "minWriterVersion": 7, "writerFeatures": [],
@@ -188,10 +192,19 @@ fn invalid_reader_facts_are_refused() {
         0,
         LogStateSelection::ReaderProtocol,
     );
-    assert!(
-        matches!(result, Err(KernelError::InvalidProtocol(_))),
-        "{result:?}"
+    let (version, raw) = result.unwrap().reader_protocol.unwrap();
+    assert_eq!(version, 0);
+    assert_eq!(
+        raw,
+        RawReaderProtocol {
+            min_reader_version: 3,
+            reader_features: None,
+        }
     );
+    assert!(matches!(
+        raw.validate(),
+        Err(KernelError::InvalidProtocol(_))
+    ));
 }
 
 #[test]

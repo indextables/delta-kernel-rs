@@ -18,7 +18,7 @@ use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::visitors::visit_deletion_vector_at;
 use crate::actions::{
     ADD_NAME, Add, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME, Metadata, PROTOCOL_NAME,
-    Protocol, REMOVE_NAME, Remove, SIDECAR_NAME, Sidecar,
+    Protocol, REMOVE_NAME, RawProtocol, Remove, SIDECAR_NAME, Sidecar,
 };
 use crate::engine_data::{GetData, MapItem, RowVisitor, TypedGetData as _};
 use crate::log_file::{LogFile, LogFileKind};
@@ -134,8 +134,9 @@ pub struct LogFileActions {
 pub struct VersionFacts {
     /// The version.
     pub version: Version,
-    /// The `protocol` action, if the batch holds one.
-    pub protocol: Option<Protocol>,
+    /// The `protocol` action as written, if the batch holds one. It is not validated here;
+    /// [`RawProtocol::validate`] applies kernel's protocol rules.
+    pub protocol: Option<RawProtocol>,
     /// The `metaData` action, if the batch holds one.
     pub metadata: Option<Metadata>,
     /// The selected domains' `domainMetadata` actions, including removals.
@@ -801,7 +802,7 @@ struct VersionFactsVisitor<'d> {
 
 impl VersionFactsVisitor<'_> {
     fn visit_protocol_metadata(&mut self, batch: &dyn EngineData) -> KernelResult<()> {
-        let mut protocol = crate::actions::visitors::ProtocolVisitor::default();
+        let mut protocol = crate::actions::visitors::RawProtocolVisitor::default();
         protocol.visit_rows_of(batch)?;
         let mut metadata = crate::actions::visitors::MetadataVisitor::default();
         metadata.visit_rows_of(batch)?;

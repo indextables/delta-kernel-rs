@@ -9,7 +9,7 @@
 use std::sync::LazyLock;
 
 use crate::actions::visitors::SidecarVisitor;
-use crate::actions::{METADATA_NAME, PROTOCOL_NAME, ReaderProtocol};
+use crate::actions::{METADATA_NAME, PROTOCOL_NAME, RawReaderProtocol};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::log_file::{LogFile, LogFileKind, LogFileSet};
 use crate::schema::{
@@ -43,8 +43,9 @@ impl LogStateSelection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SelectedLogState {
-    /// The latest reader protocol and the version that set it, when selected.
-    pub reader_protocol: Option<(Version, ReaderProtocol)>,
+    /// The latest reader protocol as written (not validated) and the version that set it, when
+    /// selected. [`RawReaderProtocol::validate`] applies kernel's reader-side protocol rules.
+    pub reader_protocol: Option<(Version, RawReaderProtocol)>,
     /// The latest `metaData.id` and the version that set it, when selected.
     pub metadata_id: Option<(Version, String)>,
 }
@@ -59,13 +60,13 @@ pub struct SelectedLogState {
 /// [`JsonHandler::read_json_log_files`] or [`ParquetHandler::read_parquet_files`]: a commit at the
 /// length its [`LogFile`] carries, or by the engine's rule for an unknown length.
 ///
-/// The reader facts are validated by [`ReaderProtocol::try_new`]; no writer field is read.
+/// The reader facts are returned as written, not validated, so a caller can apply its own
+/// refusals before kernel's ([`RawReaderProtocol::validate`]); no writer field is read.
 ///
 /// # Errors
 ///
 /// Returns [`KernelError::MissingProtocol`] or [`KernelError::MissingMetadata`] if the files do
-/// not answer the selection, [`KernelError::InvalidProtocol`] for invalid reader facts, and the
-/// engine's errors.
+/// not answer the selection, and the engine's errors.
 ///
 /// [`JsonHandler::read_json_log_files`]: crate::JsonHandler::read_json_log_files
 /// [`ParquetHandler::read_parquet_files`]: crate::ParquetHandler::read_parquet_files
@@ -237,7 +238,7 @@ impl Replay {
             let mut visitor = ReaderProtocolVisitor::default();
             visitor.visit_rows_of(batch)?;
             if let Some(protocol) = visitor.found {
-                self.found.reader_protocol = Some((version, protocol?));
+                self.found.reader_protocol = Some((version, protocol));
             }
         }
         if self.want_metadata_id && self.found.metadata_id.is_none() {
@@ -253,7 +254,7 @@ impl Replay {
 
 #[derive(Default)]
 struct ReaderProtocolVisitor {
-    found: Option<KernelResult<ReaderProtocol>>,
+    found: Option<RawReaderProtocol>,
 }
 
 impl RowVisitor for ReaderProtocolVisitor {
@@ -281,7 +282,10 @@ impl RowVisitor for ReaderProtocolVisitor {
             };
             let features: Option<Vec<String>> =
                 getters[1].get_opt(row, "protocol.readerFeatures")?;
-            self.found = Some(ReaderProtocol::try_new(version, features));
+            self.found = Some(RawReaderProtocol {
+                min_reader_version: version,
+                reader_features: features,
+            });
             break;
         }
         Ok(())

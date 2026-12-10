@@ -883,8 +883,7 @@ impl TableConfiguration {
     }
 
     /// The logical schema ([`SchemaRef`]) of this table at this version.
-    #[internal_api]
-    pub(crate) fn logical_schema(&self) -> SchemaRef {
+    pub fn logical_schema(&self) -> SchemaRef {
         self.logical_schema.clone()
     }
 

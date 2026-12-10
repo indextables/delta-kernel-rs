@@ -14,7 +14,7 @@ use url::Url;
 
 use super::{FileActionKind, FileActionRef, VersionFacts};
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::actions::{DomainMetadata, Metadata, Protocol};
+use crate::actions::{DomainMetadata, Metadata, RawProtocol};
 use crate::utils::require;
 use crate::{KernelError, KernelResult, Version};
 
@@ -251,7 +251,7 @@ struct Reconciled {
 /// [`VersionFacts`] in any order.
 #[derive(Debug, Clone, Default)]
 pub struct LogStateFold {
-    protocol: Option<(Version, Protocol)>,
+    protocol: Option<(Version, RawProtocol)>,
     metadata: Option<(Version, Metadata)>,
     domains: HashMap<String, (Version, DomainMetadata)>,
 }
@@ -308,8 +308,8 @@ impl LogStateFold {
         Ok(())
     }
 
-    /// The newest `protocol` and its version.
-    pub fn protocol(&self) -> Option<(Version, &Protocol)> {
+    /// The newest `protocol`, as written (not validated), and its version.
+    pub fn protocol(&self) -> Option<(Version, &RawProtocol)> {
         self.protocol.as_ref().map(|(v, p)| (*v, p))
     }
 
@@ -483,7 +483,12 @@ mod tests {
     ) -> VersionFacts {
         VersionFacts {
             version,
-            protocol: protocol.map(|v| Protocol::try_new_legacy(v, 2).unwrap()),
+            protocol: protocol.map(|v| RawProtocol {
+                min_reader_version: v,
+                min_writer_version: 2,
+                reader_features: None,
+                writer_features: None,
+            }),
             metadata: None,
             domains: domain
                 .map(|(name, removed)| {
@@ -510,7 +515,7 @@ mod tests {
         first.merge(second).unwrap();
 
         assert_eq!(
-            first.protocol().map(|(v, p)| (v, p.min_reader_version())),
+            first.protocol().map(|(v, p)| (v, p.min_reader_version)),
             Some((5, 2))
         );
         let live: Vec<_> = first.domains().map(|d| d.domain().to_string()).collect();

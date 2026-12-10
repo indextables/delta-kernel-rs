@@ -107,6 +107,27 @@ impl RowVisitor for ProtocolVisitor {
     }
 }
 
+/// Reads the first `protocol` action of the visited rows as written, without validating it.
+#[derive(Default)]
+pub(crate) struct RawProtocolVisitor {
+    pub(crate) protocol: Option<RawProtocol>,
+}
+
+impl RowVisitor for RawProtocolVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        PROTOCOL_LEAVES.as_ref()
+    }
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for i in 0..row_count {
+            if let Some(protocol) = visit_raw_protocol_at(i, getters)? {
+                self.protocol = Some(protocol);
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[allow(unused)]
 #[derive(Default)]
 #[internal_api]
@@ -663,6 +684,16 @@ pub(crate) fn visit_protocol_at<'a>(
     row_index: usize,
     getters: &[&'a dyn GetData<'a>],
 ) -> KernelResult<Option<Protocol>> {
+    visit_raw_protocol_at(row_index, getters)?
+        .map(|raw| raw.validate())
+        .transpose()
+}
+
+/// Reads the `protocol` action at `row_index` as written, without validating it.
+pub(crate) fn visit_raw_protocol_at<'a>(
+    row_index: usize,
+    getters: &[&'a dyn GetData<'a>],
+) -> KernelResult<Option<RawProtocol>> {
     require!(
         getters.len() == 4,
         KernelError::InternalError(format!(
@@ -676,18 +707,17 @@ pub(crate) fn visit_protocol_at<'a>(
         return Ok(None);
     };
     let min_writer_version: i32 = getters[1].get(row_index, "protocol.min_writer_version")?;
-    let reader_features: Option<Vec<_>> =
+    let reader_features: Option<Vec<String>> =
         getters[2].get_opt(row_index, "protocol.reader_features")?;
-    let writer_features: Option<Vec<_>> =
+    let writer_features: Option<Vec<String>> =
         getters[3].get_opt(row_index, "protocol.writer_features")?;
 
-    let protocol = Protocol::try_new(
+    Ok(Some(RawProtocol {
         min_reader_version,
         min_writer_version,
         reader_features,
         writer_features,
-    )?;
-    Ok(Some(protocol))
+    }))
 }
 
 /// This visitor extracts the in-commit timestamp (ICT) from a CommitInfo action in the log it is
