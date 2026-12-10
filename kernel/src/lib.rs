@@ -729,8 +729,9 @@ pub trait StorageHandler: AsAny {
         }
     }
 
-    /// Lists the files directly inside `path`'s directory whose names sort at or after `path`'s
-    /// file name and before `end`'s, in lexicographic order.
+    /// Lists the files directly inside `path`'s directory whose names sort strictly after `path`'s
+    /// file name and strictly before `end`'s, in lexicographic order, as
+    /// [`list_from`](Self::list_from) does.
     ///
     /// Unlike [`list_from`](Self::list_from), the listing never descends into subdirectories, so
     /// a Delta log listing never pages through `_sidecars/` or `_staged_commits/`. The provided
