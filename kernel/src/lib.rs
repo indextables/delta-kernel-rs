@@ -137,6 +137,8 @@ pub use log_file::{LogFile, LogFileKind, LogFileSet};
 pub use log_path::LogPath;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 pub use table_root::TableRoot;
+/// The clustering columns a `delta.clustering` domain configuration declares, as physical paths.
+pub use clustering::parse_clustering_columns;
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.
 #[cfg(feature = "test-utils")]
