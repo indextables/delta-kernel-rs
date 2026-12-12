@@ -124,6 +124,7 @@ impl From<&KernelError> for FFIKernelError {
             #[cfg(feature = "default-engine-base")]
             KernelError::Reqwest(_) => FFIKernelError::ReqwestError,
             KernelError::FileNotFound(_) => FFIKernelError::FileNotFoundError,
+            KernelError::LogFileNotFound { .. } => FFIKernelError::FileNotFoundError,
             KernelError::MissingColumn(_) => FFIKernelError::MissingColumnError,
             KernelError::UnexpectedColumnType(_) => FFIKernelError::UnexpectedColumnTypeError,
             KernelError::MissingData(_) => FFIKernelError::MissingDataError,

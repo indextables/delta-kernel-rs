@@ -174,7 +174,7 @@ impl<'a> ListItem<'a> {
 /// materialize the map using [`MapItem::get`].
 ///
 /// [`materialize`]: MapItem::materialize
-#[derive(Constructor)]
+#[derive(Clone, Constructor)]
 pub struct MapItem<'a> {
     keys: &'a dyn StringArrayAccessor,
     values: &'a dyn StringArrayAccessor,
@@ -196,6 +196,15 @@ impl<'a> MapItem<'a> {
     pub(crate) fn keys(&self) -> impl Iterator<Item = &'a str> + use<'a> {
         let keys = self.keys;
         self.offsets.clone().map(move |idx| keys.value(idx))
+    }
+
+    /// Iterates over every entry in storage order, a null value as `None`.
+    pub fn entries_with_nulls(&self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + use<'a> {
+        let (keys, values) = (self.keys, self.values);
+        self.offsets.clone().map(move |index| {
+            let value = values.is_valid(index).then(|| values.value(index));
+            (keys.value(index), value)
+        })
     }
 
     /// Iterates over non-null entries in storage order.
