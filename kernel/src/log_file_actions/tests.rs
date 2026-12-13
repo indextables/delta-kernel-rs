@@ -427,3 +427,42 @@ fn missing_file_taken_by_name_is_reported_as_such() {
         read.err()
     );
 }
+
+#[rstest]
+#[case::metadata(
+    "metaData",
+    serde_json::json!({"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}}, "schemaString": "{\"type\":\"struct\",\"fields\":[]}", "partitionColumns": [], "configuration": {}}}),
+    serde_json::json!({"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}}, "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"x\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}", "partitionColumns": [], "configuration": {}}})
+)]
+#[case::protocol(
+    "protocol",
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 3}})
+)]
+fn two_different_actions_of_one_kind_in_a_commit_are_refused(
+    #[case] kind: &str,
+    #[case] first: serde_json::Value,
+    #[case] second: serde_json::Value,
+) {
+    let table = Memory::new();
+    let selection = ActionSelection {
+        protocol_metadata: true,
+        ..Default::default()
+    };
+    for (a, b) in [(&first, &second), (&second, &first)] {
+        let file = table.commit(1, &[a.clone(), b.clone()]);
+        let failed = LogFileActionReader::new(&table.root, selection.clone())
+            .read(&table.engine(), &file)
+            .and_then(|read| read.batches.collect::<KernelResult<Vec<_>>>().map(|_| ()));
+        let e = failed.expect_err("two different actions of one kind at one version");
+        let expected = format!("two different {kind} actions at version 1");
+        assert!(e.to_string().contains(&expected), "{e}");
+    }
+    // the same action twice is one action
+    let file = table.commit(1, &[first.clone(), first.clone()]);
+    let read = LogFileActionReader::new(&table.root, selection)
+        .read(&table.engine(), &file)
+        .unwrap();
+    let (_, facts, _) = collect(read);
+    assert_eq!(facts.len(), 1);
+}

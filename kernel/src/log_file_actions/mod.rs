@@ -794,6 +794,41 @@ impl RowVisitor for CommitFactsVisitor {
     }
 }
 
+/// Visits every row of one action kind (`protocol` or `metaData`), keeping the action and
+/// refusing a second, different one.
+struct DistinctAction<T> {
+    kind: &'static str,
+    version: Version,
+    leaves: &'static LazyLock<ColumnNamesAndTypes>,
+    visit_at: for<'a> fn(usize, &[&'a dyn GetData<'a>]) -> KernelResult<Option<T>>,
+    action: Option<T>,
+}
+
+impl<T: PartialEq> RowVisitor for DistinctAction<T> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        self.leaves.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let Some(action) = (self.visit_at)(row, getters)? else {
+                continue;
+            };
+            match &self.action {
+                None => self.action = Some(action),
+                Some(kept) => require!(
+                    *kept == action,
+                    KernelError::generic(format!(
+                        "the log holds two different {} actions at version {}",
+                        self.kind, self.version
+                    ))
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Collects a batch's `protocol`, `metaData` and selected domain metadata.
 struct VersionFactsVisitor<'d> {
     facts: VersionFacts,
@@ -801,13 +836,29 @@ struct VersionFactsVisitor<'d> {
 }
 
 impl VersionFactsVisitor<'_> {
+    /// Takes the batch's `protocol` and `metaData`. The Delta protocol allows at most one of each
+    /// per version, so two different actions of one kind in the batch fail naming the kind and
+    /// the version; two identical ones are one action.
     fn visit_protocol_metadata(&mut self, batch: &dyn EngineData) -> KernelResult<()> {
-        let mut protocol = crate::actions::visitors::RawProtocolVisitor::default();
+        let version = self.facts.version;
+        let mut protocol = DistinctAction {
+            kind: "protocol",
+            version,
+            leaves: &crate::actions::visitors::PROTOCOL_LEAVES,
+            visit_at: crate::actions::visitors::visit_raw_protocol_at,
+            action: None,
+        };
         protocol.visit_rows_of(batch)?;
-        let mut metadata = crate::actions::visitors::MetadataVisitor::default();
+        let mut metadata = DistinctAction {
+            kind: "metaData",
+            version,
+            leaves: &crate::actions::visitors::METADATA_LEAVES,
+            visit_at: crate::actions::visitors::visit_metadata_at,
+            action: None,
+        };
         metadata.visit_rows_of(batch)?;
-        self.facts.protocol = protocol.protocol;
-        self.facts.metadata = metadata.metadata;
+        self.facts.protocol = protocol.action;
+        self.facts.metadata = metadata.action;
         Ok(())
     }
 }

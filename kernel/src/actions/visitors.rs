@@ -107,27 +107,6 @@ impl RowVisitor for ProtocolVisitor {
     }
 }
 
-/// Reads the first `protocol` action of the visited rows as written, without validating it.
-#[derive(Default)]
-pub(crate) struct RawProtocolVisitor {
-    pub(crate) protocol: Option<RawProtocol>,
-}
-
-impl RowVisitor for RawProtocolVisitor {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        PROTOCOL_LEAVES.as_ref()
-    }
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        for i in 0..row_count {
-            if let Some(protocol) = visit_raw_protocol_at(i, getters)? {
-                self.protocol = Some(protocol);
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[allow(unused)]
 #[derive(Default)]
 #[internal_api]
