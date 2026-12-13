@@ -155,6 +155,16 @@ pub(crate) fn create_clustering_domain_metadata(columns: &[ColumnName]) -> Domai
 /// Returns an error if the configuration is not a valid clustering domain configuration.
 pub fn parse_clustering_columns(json_str: &str) -> KernelResult<Vec<ColumnName>> {
     let metadata: ClusteringDomainMetadata = serde_json::from_str(json_str)?;
+    // A clustering column is named by a non-empty path of field names.
+    if metadata
+        .clustering_columns
+        .iter()
+        .any(|path| path.is_empty())
+    {
+        return Err(KernelError::generic(
+            "a clustering column's name path is empty in the delta.clustering domain metadata",
+        ));
+    }
     Ok(metadata
         .clustering_columns
         .into_iter()
@@ -167,6 +177,12 @@ mod tests {
     use super::*;
     use crate::expressions::column_name;
     use crate::schema::{DataType, StructField, schema};
+
+    #[test]
+    fn an_empty_name_path_is_refused() {
+        assert!(parse_clustering_columns(r#"{"clusteringColumns": [[]]}"#).is_err());
+        assert!(parse_clustering_columns(r#"{"clusteringColumns": [["a"], []]}"#).is_err());
+    }
 
     #[rstest::rstest]
     #[case::simple(
