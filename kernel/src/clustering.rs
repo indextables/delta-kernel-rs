@@ -154,6 +154,13 @@ pub(crate) fn create_clustering_domain_metadata(columns: &[ColumnName]) -> Domai
 ///
 /// Returns an error if the configuration is not a valid clustering domain configuration.
 pub fn parse_clustering_columns(json_str: &str) -> KernelResult<Vec<ColumnName>> {
+    // A domain configuration is a JSON object. Serde would also read a struct from a JSON array
+    // by position, taking `[[["a"]]]` for `{"clusteringColumns": [["a"]]}`.
+    if !json_str.trim_start().starts_with('{') {
+        return Err(KernelError::generic(
+            "the delta.clustering domain metadata configuration is not a JSON object",
+        ));
+    }
     let metadata: ClusteringDomainMetadata = serde_json::from_str(json_str)?;
     // A clustering column is named by a non-empty path of field names.
     if metadata
@@ -177,6 +184,17 @@ mod tests {
     use super::*;
     use crate::expressions::column_name;
     use crate::schema::{DataType, StructField, schema};
+
+    #[test]
+    fn a_configuration_that_is_not_an_object_is_refused() {
+        for config in [r#"[[["a"]]]"#, " \n[[[\"a\"]]]", r#"[["a"]]"#] {
+            assert!(parse_clustering_columns(config).is_err(), "{config}");
+        }
+        assert_eq!(
+            parse_clustering_columns(" {\"clusteringColumns\": [[\"a\"]]}").unwrap(),
+            vec![ColumnName::new(["a"])]
+        );
+    }
 
     #[test]
     fn an_empty_name_path_is_refused() {
