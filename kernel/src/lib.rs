@@ -138,6 +138,8 @@ pub use clustering::parse_clustering_columns;
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_file::{LogFile, LogFileKind, LogFileSet};
 pub use log_path::LogPath;
+/// The file name of one part of a multi-part checkpoint.
+pub use path::multipart_checkpoint_name;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 pub use table_root::TableRoot;
 

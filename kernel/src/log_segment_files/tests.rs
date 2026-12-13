@@ -9,7 +9,7 @@ use crate::engine::{CancellableEngine, DelegatingEngine, RelaxedCounter};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path as ObjectPath;
-use crate::path::tests::multipart_checkpoint_name;
+use crate::path::multipart_checkpoint_name;
 use crate::unit_test_utils::TestCancellationToken;
 use crate::{Engine as _, FileMeta, KernelResultIterator, StorageHandler};
 

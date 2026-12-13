@@ -527,6 +527,14 @@ impl ParsedLogPath<Url> {
     }
 }
 
+/// The file name of part `part_num` of `num_parts` of a multi-part checkpoint at `version`:
+/// `<version>.checkpoint.<part_num>.<num_parts>.parquet`, each number zero-padded as the Delta
+/// protocol names it. Kernel never writes multi-part checkpoints; readers that are handed a
+/// checkpoint's version and part count use this to name its parts.
+pub fn multipart_checkpoint_name(version: Version, part_num: u32, num_parts: u32) -> String {
+    format!("{version:020}.checkpoint.{part_num:010}.{num_parts:010}.parquet")
+}
+
 // TODO(#3058): Consolidate log filename utilities in a dedicated file_names.rs module.
 /// Returns a published commit filename, such as `00000000000000000001.json`.
 pub(crate) fn published_commit_file_name(version: Version) -> String {
@@ -627,16 +635,6 @@ pub(crate) mod tests {
             size,
         })
         .unwrap_or_else(|| panic!("{filename} is not a log path"))
-    }
-
-    /// One part of a multi-part checkpoint. Kernel never writes these, so there's no production
-    /// constructor to reuse.
-    pub(crate) fn multipart_checkpoint_name(
-        version: Version,
-        part_num: u32,
-        num_parts: u32,
-    ) -> String {
-        format!("{version:020}.checkpoint.{part_num:010}.{num_parts:010}.parquet")
     }
 
     impl ParsedLogPath<FileMeta> {
@@ -835,6 +833,24 @@ pub(crate) mod tests {
         assert_eq!(log_path.file_type, LogPathFileType::Commit);
         assert_eq!(log_path.filename, filename);
         assert_eq!(log_path, log_root_path);
+    }
+
+    #[test]
+    fn multipart_checkpoint_name_parses_back_as_that_part() {
+        let name = multipart_checkpoint_name(8, 3, 12);
+        assert_eq!(
+            name,
+            "00000000000000000008.checkpoint.0000000003.0000000012.parquet"
+        );
+        let parsed = parse_log_path(&name, 1);
+        assert_eq!(parsed.version, 8);
+        assert_eq!(
+            parsed.file_type,
+            MultiPartCheckpoint {
+                part_num: 3,
+                num_parts: 12
+            }
+        );
     }
 
     #[test]

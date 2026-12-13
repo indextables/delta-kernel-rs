@@ -35,8 +35,7 @@ use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
 use crate::parquet::arrow::ArrowWriter;
-use crate::path::tests::multipart_checkpoint_name;
-use crate::path::{LogPathFileType, ParsedLogPath};
+use crate::path::{LogPathFileType, ParsedLogPath, multipart_checkpoint_name};
 use crate::scan::test_utils::{
     add_batch_simple, add_batch_with_remove, adds_only_batch, remove_only_batch,
     sidecar_batch_with_given_paths, sidecar_batch_with_given_paths_and_sizes,
