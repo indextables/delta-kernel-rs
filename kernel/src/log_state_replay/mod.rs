@@ -6,10 +6,12 @@
 //! projects only the selected leaves, drops each from the projection once answered, and stops as
 //! soon as the selection is complete.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use crate::actions::{METADATA_NAME, PROTOCOL_NAME, RawReaderProtocol};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
+use crate::log_discovery::CompactDiscoveredLog;
 use crate::log_file::{LogFile, LogFileKind, LogFileSet};
 use crate::schema::{
     ArrayType, ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType,
@@ -72,6 +74,47 @@ pub fn replay_log_state(
     upto: Version,
     selection: LogStateSelection,
 ) -> KernelResult<SelectedLogState> {
+    let commits = files
+        .commits()
+        .iter()
+        .rev()
+        .filter(|file| file.version() <= upto);
+    let checkpoint = files
+        .checkpoint_parts()
+        .iter()
+        .filter(|file| file.version() <= upto);
+    replay_files(
+        engine,
+        commits.map(|file| Ok(Cow::Borrowed(file))),
+        checkpoint.map(|file| Ok(Cow::Borrowed(file))),
+        selection,
+    )
+}
+
+impl CompactDiscoveredLog {
+    /// Replays selected state, resolving the next location only when replay needs its file.
+    pub fn replay(
+        &self,
+        engine: &dyn Engine,
+        upto: Version,
+        selection: LogStateSelection,
+    ) -> KernelResult<SelectedLogState> {
+        replay_files(
+            engine,
+            self.replay_commits(upto).map(|file| file.map(Cow::Owned)),
+            self.replay_checkpoint(upto)
+                .map(|file| file.map(Cow::Owned)),
+            selection,
+        )
+    }
+}
+
+fn replay_files<'a>(
+    engine: &dyn Engine,
+    mut commits: impl Iterator<Item = KernelResult<Cow<'a, LogFile>>>,
+    mut checkpoint: impl Iterator<Item = KernelResult<Cow<'a, LogFile>>>,
+    selection: LogStateSelection,
+) -> KernelResult<SelectedLogState> {
     let mut state = Replay {
         want_protocol: selection.protocol(),
         want_metadata_id: selection.metadata_id(),
@@ -80,20 +123,25 @@ pub fn replay_log_state(
             metadata_id: None,
         },
     };
-    for commit in files.commits().iter().rev().filter(|c| c.version() <= upto) {
-        if state.complete() {
+    while !state.complete() {
+        let Some(commit) = commits.next().transpose()? else {
             break;
+        };
+        let result = state.read(engine, &commit);
+        if matches!(commit, Cow::Owned(_)) {
+            tracing::trace!(target: "delta_kernel::log_discovery::consume", version = commit.version());
         }
-        state.read(engine, commit)?;
+        result?;
     }
-    let checkpoint_answers = files.checkpoint_version().is_some_and(|v| v <= upto);
-    if !state.complete() && checkpoint_answers {
-        for part in files.checkpoint_parts() {
-            if state.complete() {
-                break;
-            }
-            state.read_checkpoint(engine, part)?;
+    while !state.complete() {
+        let Some(part) = checkpoint.next().transpose()? else {
+            break;
+        };
+        let result = state.read_checkpoint(engine, &part);
+        if matches!(part, Cow::Owned(_)) {
+            tracing::trace!(target: "delta_kernel::log_discovery::consume", version = part.version());
         }
+        result?;
     }
     if state.want_protocol && state.found.reader_protocol.is_none() {
         return Err(KernelError::MissingProtocol);

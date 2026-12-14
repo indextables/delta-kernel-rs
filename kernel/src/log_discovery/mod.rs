@@ -18,14 +18,18 @@ use tracing::{debug, info};
 use url::Url;
 
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::log_file::{LogFile, LogFileKind, LogFileSet};
-use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
+use crate::log_file::{LogFile, LogFileKind, LogFileSet, validate_commit_versions};
+use crate::log_segment_files::{
+    CheckpointHandling, ListingAccumulator, ListingMetadata, LogSegmentFiles,
+};
 use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
-use crate::path::{LogPathFileType, ParsedLogPath};
+use crate::path::{
+    LogPathFileType, ParsedLogPath, VERSION_LEN, classify_log_name, is_delta_log_directory,
+};
 use crate::utils::require;
 use crate::{
     Engine, FileMeta, FileSize, KernelError, KernelResult, KernelResultIterator, ReferenceKind,
-    TableRoot, Version,
+    ShallowFile, TableRoot, Version,
 };
 
 /// Where [`LogDiscovery`] finds the checkpoint it starts from.
@@ -158,39 +162,193 @@ pub struct LogDiscovery {
     end: Option<Version>,
 }
 
-/// Log discovery before materializing selected file locations.
-pub struct CompactDiscoveredLog;
+/// An ordered log with a validated replay range and deferred file locations.
+pub struct CompactDiscoveredLog {
+    log_root: Url,
+    checkpoint_parts: Vec<CompactLogPath>,
+    commits: Vec<CompactLogPath>,
+    original_commits: Vec<CompactLogPath>,
+    latest: Version,
+    had_full_entries: bool,
+}
 
 impl CompactDiscoveredLog {
     /// The latest version described by the listing.
     pub fn latest(&self) -> Version {
-        todo!("compact listing implementation phase")
+        self.latest
     }
 
     /// Count and total encoded location bytes of all selected files.
     pub fn materialized_input(&self) -> (usize, usize) {
-        todo!("compact listing implementation phase")
+        self.checkpoint_parts
+            .iter()
+            .chain(&self.commits)
+            .chain(&self.original_commits)
+            .fold((0, 0usize), |(count, bytes), path| {
+                (count + 1, bytes.saturating_add(self.location_len(path)))
+            })
     }
 
     /// The longest encoded location in the replay inputs.
     pub fn replay_location_len(&self) -> usize {
-        todo!("compact listing implementation phase")
+        let commits = if self.had_full_entries {
+            self.commits
+                .iter()
+                .map(|path| self.location_len(path))
+                .max()
+                .unwrap_or(0)
+        } else {
+            self.commits
+                .first()
+                .map_or(0, |path| self.location_len(path))
+        };
+        self.checkpoint_parts
+            .iter()
+            .map(|path| self.location_len(path))
+            .fold(commits, usize::max)
+    }
+
+    fn location_len(&self, path: &CompactLogPath) -> usize {
+        match &path.location {
+            ListedLocation::Full(metadata) => metadata.location.as_str().len(),
+            ListedLocation::Relative { .. } => {
+                let name_len = if path.filename.is_empty() {
+                    VERSION_LEN + ".json".len()
+                } else {
+                    path.filename.len()
+                };
+                self.log_root.as_str().len() + name_len
+            }
+        }
     }
 
     /// Materializes the selected discovery result and original commit window.
     pub fn into_discovered(self) -> KernelResult<DiscoveredLog> {
-        todo!("compact listing implementation phase")
+        let materialize = |paths: Vec<CompactLogPath>| {
+            paths
+                .into_iter()
+                .map(|path| materialize_file(&self.log_root, &path))
+                .collect::<KernelResult<Vec<_>>>()
+        };
+        let files = LogFileSet::try_new(
+            materialize(self.checkpoint_parts)?,
+            materialize(self.commits)?,
+        )?;
+        Ok(DiscoveredLog {
+            files,
+            original_commits: materialize(self.original_commits)?,
+            latest: self.latest,
+            probed: Vec::new(),
+            stopped_over: None,
+            listed: true,
+        })
     }
 
-    /// Replays selected state, materializing the next file only when replay needs it.
-    pub fn replay(
-        &self,
-        _engine: &dyn Engine,
-        _upto: Version,
-        _selection: crate::log_state_replay::LogStateSelection,
-    ) -> KernelResult<crate::log_state_replay::SelectedLogState> {
-        todo!("compact listing implementation phase")
+    pub(crate) fn replay_commits(&self, upto: Version) -> impl KernelResultIterator<LogFile> + '_ {
+        self.commits
+            .iter()
+            .rev()
+            .filter(move |path| path.version <= upto)
+            .map(|path| materialize_file(&self.log_root, path))
     }
+
+    pub(crate) fn replay_checkpoint(
+        &self,
+        upto: Version,
+    ) -> impl KernelResultIterator<LogFile> + '_ {
+        self.checkpoint_parts
+            .iter()
+            .filter(move |path| path.version <= upto)
+            .map(|path| materialize_file(&self.log_root, path))
+    }
+}
+
+#[derive(Clone)]
+enum ListedLocation {
+    Full(Box<FileMeta>),
+    Relative { size: FileSize, last_modified: i64 },
+}
+
+type CompactLogPath = ParsedLogPath<ListedLocation>;
+
+impl ListingMetadata for ListedLocation {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Full(metadata) => metadata.size,
+            Self::Relative { size, .. } => *size,
+        }
+    }
+
+    fn display_name<'a>(&'a self, filename: &'a str) -> &'a str {
+        match self {
+            Self::Full(metadata) => metadata.location.as_str(),
+            Self::Relative { .. } => filename,
+        }
+    }
+}
+
+fn parse_shallow_entry(entry: ShallowFile<'_>, in_delta_log_dir: bool) -> Option<CompactLogPath> {
+    match entry {
+        ShallowFile::Full(metadata) => {
+            let path = ParsedLogPath::new(metadata.location.clone())?;
+            Some(ParsedLogPath {
+                location: ListedLocation::Full(Box::new(metadata.clone())),
+                filename: path.filename,
+                extension: path.extension,
+                version: path.version,
+                file_type: path.file_type,
+            })
+        }
+        ShallowFile::Relative {
+            name,
+            size,
+            last_modified,
+        } => {
+            let (version, _, file_type) = classify_log_name(name, in_delta_log_dir, false)?;
+            // Ordinary commits can recover their basename from the version.
+            let filename = if matches!(file_type, LogPathFileType::Commit) && size != 0 {
+                String::new()
+            } else {
+                name.to_owned()
+            };
+            Some(ParsedLogPath {
+                location: ListedLocation::Relative {
+                    size,
+                    last_modified,
+                },
+                filename,
+                extension: String::new(),
+                version,
+                file_type,
+            })
+        }
+    }
+}
+
+// @spec CORE-DKE-KRN-014, CORE-DKE-KRN-015
+fn materialize_file(log_root: &Url, path: &CompactLogPath) -> KernelResult<LogFile> {
+    let metadata = match &path.location {
+        ListedLocation::Full(metadata) => (**metadata).clone(),
+        ListedLocation::Relative {
+            size,
+            last_modified,
+        } => {
+            let url = if path.filename.is_empty() {
+                commit_url(log_root, path.version)?
+            } else {
+                log_root.join(&path.filename)?
+            };
+            #[cfg(test)]
+            tests::MATERIALIZED_LOCATIONS.with(|count| count.set(count.get() + 1));
+            tracing::trace!(target: "delta_kernel::log_discovery::materialize", version = path.version);
+            FileMeta::new(url, *last_modified, *size)
+        }
+    };
+    Ok(LogFile::from_parts(
+        metadata,
+        log_file_kind(&path.file_type),
+        path.version,
+    ))
 }
 
 impl LogDiscovery {
@@ -267,9 +425,88 @@ impl LogDiscovery {
         }
     }
 
-    /// Discovers a log by listing, deferring the selected files' full locations.
-    pub fn run_compact(&self, _engine: &dyn Engine) -> KernelResult<CompactDiscoveredLog> {
-        todo!("compact listing implementation phase")
+    /// Discovers a log by listing from the first version, deferring the selected file locations.
+    ///
+    /// This entry point requires [`CheckpointSource::None`] and [`CommitDiscovery::List`].
+    /// It preserves the configured end bound and original-commit window.
+    // @spec CORE-DKE-KRN-013
+    pub fn run_compact(&self, engine: &dyn Engine) -> KernelResult<CompactDiscoveredLog> {
+        require!(
+            matches!(self.checkpoint, CheckpointSource::None)
+                && matches!(self.commits, CommitDiscovery::List),
+            KernelError::Unsupported(
+                "compact discovery requires listing without a checkpoint hint".into()
+            )
+        );
+        if let Some(from) = self.original_from {
+            require!(
+                self.end.is_none_or(|end| from <= end.saturating_add(1)),
+                KernelError::generic(format!(
+                    "original commits from {from} start after end version {:?}",
+                    self.end
+                ))
+            );
+        }
+        let log_root = self.root.log_root()?;
+        let from = commit_url_bound(&log_root, 0)?;
+        let until = listing_end(&log_root, self.end)?;
+        let in_delta_log_dir = is_delta_log_directory(&log_root);
+        let mut acc = ListingAccumulator::new(self.end, CheckpointHandling::Adopt);
+        let mut original_commits = Vec::new();
+        let mut had_full_entries = false;
+        engine
+            .storage_handler()
+            .visit_shallow(&from, Some(&until), &mut |entry| {
+                had_full_entries |= matches!(entry, ShallowFile::Full(_));
+                let Some(path) = parse_shallow_entry(entry, in_delta_log_dir) else {
+                    return Ok(());
+                };
+                if !matches!(path.file_type, LogPathFileType::StagedCommit)
+                    && self.end.is_none_or(|end| path.version <= end)
+                {
+                    if self.original_from.is_some_and(|from| path.version >= from)
+                        && matches!(path.file_type, LogPathFileType::Commit)
+                    {
+                        original_commits.push(path.clone());
+                    }
+                    acc.push(path);
+                }
+                Ok(())
+            })?;
+        let segment = acc.finish();
+        let checkpoint_parts = segment.checkpoint_parts;
+        let mut commits = segment.ascending_commit_files;
+        commits.retain(|path| matches!(path.file_type, LogPathFileType::Commit));
+        let checkpoint = checkpoint_parts.first().map(|path| path.version);
+        validate_commit_versions(checkpoint, commits.iter().map(|path| path.version), || {
+            commits
+                .first()
+                .map(|path| path.location.display_name(&path.filename))
+                .unwrap_or_default()
+        })?;
+        require!(
+            checkpoint.is_some() || commits.first().is_none_or(|path| path.version == 0),
+            KernelError::MissingVersion(0)
+        );
+        let latest = commits
+            .last()
+            .map(|path| path.version)
+            .or(checkpoint)
+            .ok_or(KernelError::EmptyLog)?;
+        original_commits.retain(|path| path.version <= latest);
+        validate_window_versions(
+            original_commits.iter().map(|path| path.version),
+            self.original_from,
+            latest,
+        )?;
+        Ok(CompactDiscoveredLog {
+            log_root,
+            checkpoint_parts,
+            commits,
+            original_commits,
+            latest,
+            had_full_entries,
+        })
     }
 
     // === Listing ===
@@ -728,11 +965,8 @@ fn list_shallow(
     start: Version,
     end: Option<Version>,
 ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
-    let from = log_root.join(&format!("{start:020}"))?;
-    let until = match end {
-        Some(end) if end < Version::MAX => log_root.join(&format!("{:020}", end + 1))?,
-        _ => log_root.join(":")?,
-    };
+    let from = commit_url_bound(log_root, start)?;
+    let until = listing_end(log_root, end)?;
     let files = storage.list_from_shallow(&from, Some(&until))?;
     Ok(files.filter_map(move |entry| match entry {
         Ok(meta) => ParsedLogPath::new(meta)
@@ -740,6 +974,17 @@ fn list_shallow(
             .map(Ok),
         Err(error) => Some(Err(error)),
     }))
+}
+
+fn commit_url_bound(log_root: &Url, version: Version) -> KernelResult<Url> {
+    Ok(log_root.join(&format!("{version:020}"))?)
+}
+
+fn listing_end(log_root: &Url, end: Option<Version>) -> KernelResult<Url> {
+    match end.and_then(|version| version.checked_add(1)) {
+        Some(after) => commit_url_bound(log_root, after),
+        None => Ok(log_root.join(":")?),
+    }
 }
 
 fn commit_url(log_root: &Url, version: Version) -> KernelResult<Url> {
@@ -752,7 +997,11 @@ fn parts_version(parts: &[LogFile]) -> Option<Version> {
 
 /// Converts a listed log path; listing yields only names `LogFile` accepts here.
 fn to_log_file(path: ParsedLogPath) -> LogFile {
-    let kind = match path.file_type {
+    LogFile::from_parts(path.location, log_file_kind(&path.file_type), path.version)
+}
+
+fn log_file_kind(file_type: &LogPathFileType) -> LogFileKind {
+    match *file_type {
         LogPathFileType::ClassicCheckpoint => LogFileKind::ClassicCheckpoint,
         LogPathFileType::UuidCheckpoint => LogFileKind::V2Checkpoint,
         LogPathFileType::MultiPartCheckpoint {
@@ -764,8 +1013,7 @@ fn to_log_file(path: ParsedLogPath) -> LogFile {
         },
         LogPathFileType::Crc => LogFileKind::Crc,
         _ => LogFileKind::Commit,
-    };
-    LogFile::from_parts(path.location, kind, path.version)
+    }
 }
 
 /// Checks that a window of original commits is contiguous from `from` through `latest`.
@@ -774,20 +1022,28 @@ fn validate_window(
     from: Option<Version>,
     latest: Version,
 ) -> KernelResult<()> {
+    validate_window_versions(originals.iter().map(LogFile::version), from, latest)
+}
+
+fn validate_window_versions(
+    versions: impl Iterator<Item = Version>,
+    from: Option<Version>,
+    latest: Version,
+) -> KernelResult<()> {
     let Some(from) = from else {
         return Ok(());
     };
-    let mut expected = from;
-    for commit in originals {
+    let mut expected = Some(from);
+    for version in versions {
         require!(
-            commit.version() == expected,
-            KernelError::MissingVersion(expected)
+            Some(version) == expected,
+            KernelError::MissingVersion(expected.unwrap_or(Version::MAX))
         );
-        expected += 1;
+        expected = version.checked_add(1);
     }
     require!(
-        from > latest || expected == latest + 1,
-        KernelError::MissingVersion(expected)
+        from > latest || expected == latest.checked_add(1),
+        KernelError::MissingVersion(expected.unwrap_or(Version::MAX))
     );
     Ok(())
 }

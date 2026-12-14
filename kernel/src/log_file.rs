@@ -246,31 +246,16 @@ impl LogFileSet {
                 commit.location
             )));
         }
-        if let (Some(checkpoint), Some(first)) = (checkpoint_version, commits.first()) {
-            require!(
-                first.version > checkpoint,
-                KernelError::invalid_log_path(format!(
-                    "commit {} is not after checkpoint version {checkpoint}",
-                    first.location
-                ))
-            );
-            require!(
-                first.version == checkpoint + 1,
-                KernelError::MissingVersion(checkpoint + 1)
-            );
-        }
-        if let Some(pair) = commits
-            .windows(2)
-            .find(|pair| pair[0].version.checked_add(1) != Some(pair[1].version))
-        {
-            return Err(match pair[0].version.checked_add(1) {
-                Some(missing) if missing < pair[1].version => KernelError::MissingVersion(missing),
-                _ => KernelError::invalid_log_path(format!(
-                    "commit version {} appears more than once",
-                    pair[1].version
-                )),
-            });
-        }
+        validate_commit_versions(
+            checkpoint_version,
+            commits.iter().map(LogFile::version),
+            || {
+                commits
+                    .first()
+                    .map(|file| file.location.as_str())
+                    .unwrap_or_default()
+            },
+        )?;
         Ok(Self {
             checkpoint_parts,
             checkpoint_type,
@@ -316,6 +301,46 @@ impl LogFileSet {
             .map(LogFile::version)
             .or_else(|| self.checkpoint_version())
     }
+}
+
+/// Validates an ordered replay range, without needing a URL for each commit.
+pub(crate) fn validate_commit_versions<'a>(
+    checkpoint: Option<Version>,
+    mut versions: impl Iterator<Item = Version>,
+    first_location: impl FnOnce() -> &'a str,
+) -> KernelResult<()> {
+    let Some(first) = versions.next() else {
+        return Ok(());
+    };
+    if let Some(checkpoint) = checkpoint {
+        require!(
+            first > checkpoint,
+            KernelError::invalid_log_path(format!(
+                "commit {} is not after checkpoint version {checkpoint}",
+                first_location()
+            ))
+        );
+        require!(
+            first == checkpoint + 1,
+            KernelError::MissingVersion(checkpoint + 1)
+        );
+    }
+    let mut prior = first;
+    for version in versions {
+        match prior.checked_add(1) {
+            Some(expected) if expected == version => {}
+            Some(expected) if expected < version => {
+                return Err(KernelError::MissingVersion(expected));
+            }
+            _ => {
+                return Err(KernelError::invalid_log_path(format!(
+                    "commit version {version} appears more than once"
+                )));
+            }
+        }
+        prior = version;
+    }
+    Ok(())
 }
 
 /// Checks that `parts` (sorted by part number) form one complete checkpoint, returning the spec

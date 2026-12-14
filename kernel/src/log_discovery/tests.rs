@@ -44,15 +44,17 @@ impl StorageHandler for RecordingStorage {
         requests.lists.push(name(path));
         let generation = requests.listing_generation.clone();
         drop(requests);
-        Ok(Box::new(self.inner.list_from_shallow(path, end)?.map(move |result| {
-            result.map(|mut file| {
-                if let Some(generation) = &generation {
-                    file.location.set_query(Some(generation));
-                    file.last_modified = 123;
-                }
-                file
-            })
-        })))
+        Ok(Box::new(self.inner.list_from_shallow(path, end)?.map(
+            move |result| {
+                result.map(|mut file| {
+                    if let Some(generation) = &generation {
+                        file.location.set_query(Some(generation));
+                        file.last_modified = 123;
+                    }
+                    file
+                })
+            },
+        )))
     }
 
     fn read_files(
@@ -541,16 +543,29 @@ fn compact_discovery_keeps_the_full_metadata_fallback() {
     table.commits(0..=3).checkpoint(2);
     let (engine, requests) = table.engine();
     requests.lock().unwrap().listing_generation = Some("generation=42".into());
-    let discovery = table.discovery().with_checkpoint_source(CheckpointSource::None)
+    let discovery = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
         .with_original_commits(0);
     let full = discovery.run(engine.as_ref()).unwrap();
     let compact = discovery.run_compact(engine.as_ref()).unwrap();
     assert_eq!(compact.latest(), full.latest);
-    let replay_files = full.files.checkpoint_parts().iter().chain(full.files.commits());
-    let longest = replay_files.clone().map(|file| file.location().as_str().len()).max().unwrap();
+    let replay_files = full
+        .files
+        .checkpoint_parts()
+        .iter()
+        .chain(full.files.commits());
+    let longest = replay_files
+        .clone()
+        .map(|file| file.location().as_str().len())
+        .max()
+        .unwrap();
     assert_eq!(compact.replay_location_len(), longest);
-    let (count, bytes) = replay_files.chain(&full.original_commits)
-        .fold((0, 0), |(count, bytes), file| (count + 1, bytes + file.location().as_str().len()));
+    let (count, bytes) = replay_files
+        .chain(&full.original_commits)
+        .fold((0, 0), |(count, bytes), file| {
+            (count + 1, bytes + file.location().as_str().len())
+        });
     assert_eq!(compact.materialized_input(), (count, bytes));
     let selected = compact.into_discovered().unwrap();
     assert_eq!(selected.files, full.files);
@@ -566,9 +581,14 @@ fn compact_discovery_keeps_the_full_metadata_fallback() {
 fn compact_discovery_validates_the_original_window_below_the_checkpoint() {
     let table = Table::new();
     table.commits([0, 2, 3, 4]).checkpoint(2).checkpoint(3);
-    table.put("00000000000000000003.checkpoint.0000000001.0000000002.parquet", "part");
+    table.put(
+        "00000000000000000003.checkpoint.0000000001.0000000002.parquet",
+        "part",
+    );
     let (engine, _) = table.engine();
-    let discovery = table.discovery().with_checkpoint_source(CheckpointSource::None);
+    let discovery = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None);
     let full = discovery.run(engine.as_ref()).unwrap();
     let storage = Arc::new(RelativeStorage(engine.storage_handler()));
     let engine = DelegatingEngine::new(engine).with_storage_handler(storage);
@@ -578,9 +598,15 @@ fn compact_discovery_validates_the_original_window_below_the_checkpoint() {
     assert_eq!(selected.files, full.files);
     assert_eq!(selected.files.checkpoint_version(), Some(3));
     assert_eq!(versions(selected.files.commits()), [4]);
-    let error = discovery.with_original_commits(0).run_compact(&engine)
-        .err().expect("the original window is missing version 1");
-    assert!(matches!(error.without_backtrace(), KernelError::MissingVersion(1)));
+    let error = discovery
+        .with_original_commits(0)
+        .run_compact(&engine)
+        .err()
+        .expect("the original window is missing version 1");
+    assert!(matches!(
+        error.without_backtrace(),
+        KernelError::MissingVersion(1)
+    ));
 }
 
 // The implementation increments this counter at the relative location expansion.
@@ -602,11 +628,16 @@ fn compact_replay_expands_only_the_file_it_reads() {
     let storage = Arc::new(RelativeStorage(engine.storage_handler()));
     let engine = DelegatingEngine::new(engine).with_storage_handler(storage);
     MATERIALIZED_LOCATIONS.set(0);
-    let compact = table.discovery().with_checkpoint_source(CheckpointSource::None)
-        .run_compact(&engine).unwrap();
+    let compact = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .run_compact(&engine)
+        .unwrap();
     assert_eq!(compact.latest(), 2);
     assert_eq!(MATERIALIZED_LOCATIONS.get(), 0);
-    let result = compact.replay(&engine, 2, LogStateSelection::ReaderProtocol).unwrap();
+    let result = compact
+        .replay(&engine, 2, LogStateSelection::ReaderProtocol)
+        .unwrap();
     assert_eq!(result.reader_protocol.unwrap().0, 2);
     assert_eq!(MATERIALIZED_LOCATIONS.get(), 1);
 }
@@ -639,7 +670,10 @@ impl StorageHandler for RelativeStorage {
         Ok(())
     }
 
-    fn read_files(&self, files: Vec<FileSlice>) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+    fn read_files(
+        &self,
+        files: Vec<FileSlice>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
         self.0.read_files(files)
     }
 

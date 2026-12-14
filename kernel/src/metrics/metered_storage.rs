@@ -193,6 +193,29 @@ impl StorageHandler for MeteredStorageHandler {
         )))
     }
 
+    fn visit_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+        visit: &mut dyn FnMut(crate::ShallowFile<'_>) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let mut files = 0;
+        let result = self.inner.visit_shallow(path, end, &mut |entry| {
+            files += 1;
+            visit(entry)
+        });
+        emit_storage_span(
+            operation_id,
+            StorageListCompleted::NAME,
+            start.elapsed(),
+            files,
+            0,
+        );
+        result
+    }
+
     fn check_reference(
         &self,
         kind: crate::ReferenceKind,

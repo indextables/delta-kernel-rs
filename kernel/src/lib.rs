@@ -785,9 +785,8 @@ pub trait StorageHandler: AsAny {
         end: Option<&Url>,
         visit: &mut dyn FnMut(ShallowFile<'_>) -> KernelResult<()>,
     ) -> KernelResult<()> {
-        self.list_from_shallow(path, end)?.try_for_each(|file| {
-            visit(ShallowFile::Full(&file?))
-        })
+        self.list_from_shallow(path, end)?
+            .try_for_each(|file| visit(ShallowFile::Full(&file?)))
     }
 
     /// Checks a reference that table content makes to another object, before kernel opens it or

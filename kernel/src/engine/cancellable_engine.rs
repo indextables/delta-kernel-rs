@@ -194,6 +194,19 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
         )))
     }
 
+    fn visit_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+        visit: &mut dyn FnMut(crate::ShallowFile<'_>) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        check_cancelled(Some(&self.cancellation_token))?;
+        self.inner.visit_shallow(path, end, &mut |entry| {
+            check_cancelled(Some(&self.cancellation_token))?;
+            visit(entry)
+        })
+    }
+
     /// Returns file metadata after checking the default token for cancellation.
     ///
     /// `StorageHandler::head` accepts no cancellation token, so this wrapper cannot
