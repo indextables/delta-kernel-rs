@@ -569,12 +569,16 @@ fn compact_discovery_validates_the_original_window_below_the_checkpoint() {
     table.put("00000000000000000003.checkpoint.0000000001.0000000002.parquet", "part");
     let (engine, _) = table.engine();
     let discovery = table.discovery().with_checkpoint_source(CheckpointSource::None);
-    let compact = discovery.run_compact(engine.as_ref()).unwrap();
-    assert_eq!(compact.latest(), 4);
+    let full = discovery.run(engine.as_ref()).unwrap();
+    let storage = Arc::new(RelativeStorage(engine.storage_handler()));
+    let engine = DelegatingEngine::new(engine).with_storage_handler(storage);
+    let compact = discovery.run_compact(&engine).unwrap();
+    assert_eq!(compact.latest(), full.latest);
     let selected = compact.into_discovered().unwrap();
+    assert_eq!(selected.files, full.files);
     assert_eq!(selected.files.checkpoint_version(), Some(3));
     assert_eq!(versions(selected.files.commits()), [4]);
-    let error = discovery.with_original_commits(0).run_compact(engine.as_ref())
+    let error = discovery.with_original_commits(0).run_compact(&engine)
         .err().expect("the original window is missing version 1");
     assert!(matches!(error.without_backtrace(), KernelError::MissingVersion(1)));
 }
