@@ -2315,6 +2315,73 @@ mod blob_tests {
         (descriptor, blob)
     }
 
+    fn inline_descriptor(
+        stored: &DeletionVectorDescriptor,
+        frame: &[u8],
+    ) -> DeletionVectorDescriptor {
+        let mut payload = frame[4..frame.len() - 4].to_vec();
+        payload.resize(payload.len().next_multiple_of(4), 0);
+        DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::Inline,
+            path_or_inline_dv: z85::encode(payload),
+            offset: None,
+            size_in_bytes: stored.size_in_bytes,
+            cardinality: stored.cardinality,
+        }
+    }
+
+    // @spec CORE-DKE-KRN-017
+    #[test]
+    fn inline_and_stored_vectors_refuse_a_repeated_bitmap_key() {
+        let first = RoaringTreemap::from_iter([1u64]);
+        let mut bitmap = Vec::new();
+        RoaringTreemap::from_iter([1u64, (1u64 << 32) + 3])
+            .serialize_into(&mut bitmap)
+            .unwrap();
+        let second_key = first.serialized_size();
+        bitmap[second_key..second_key + 4].copy_from_slice(&0u32.to_le_bytes());
+
+        let (stored, blob) = crafted_blob(&bitmap);
+        let path = Url::parse("file:///deletion_vector.bin").unwrap();
+        let stored_result = stored.decode_blob(&blob, &path);
+        let (engine, ranges) = recording_engine();
+        let mut inline = inline_descriptor(&stored, &blob);
+        inline.cardinality = 1;
+        let inline_result = inline.read_blob(&engine, &path);
+        for result in [stored_result, inline_result] {
+            let error = result.expect_err("a treemap must have strictly increasing keys");
+            assert!(matches!(
+                &error,
+                Error::Kernel(KernelError::DeletionVector(_))
+            ));
+            assert!(error.to_string().contains("high key"), "{error}");
+        }
+        assert!(ranges.lock().unwrap().is_empty());
+    }
+
+    // @spec CORE-DKE-KRN-016
+    #[test]
+    fn inline_vector_checks_the_declared_payload_and_accepts_alignment_padding() {
+        let expected = RoaringTreemap::from_iter([1u64]);
+        let mut bitmap = Vec::new();
+        expected.serialize_into(&mut bitmap).unwrap();
+        let (stored, blob) = crafted_blob(&bitmap);
+        let mut inline = inline_descriptor(&stored, &blob);
+        assert_ne!(inline.size_in_bytes % 4, 0, "the fixture needs Z85 padding");
+        let path = Url::parse("file:///not-used").unwrap();
+        let storage = SyncEngine::new().storage_handler();
+        assert_eq!(inline.read(storage.clone(), &path).unwrap(), expected);
+
+        inline.size_in_bytes -= 1;
+        let error = inline
+            .read(storage, &path)
+            .expect_err("the size truncates the bitmap");
+        assert!(matches!(
+            &error,
+            Error::Kernel(KernelError::DeletionVector(_))
+        ));
+    }
+
     #[rstest]
     #[case::count_beyond_bytes({
         let mut b = u64::MAX.to_le_bytes().to_vec();
