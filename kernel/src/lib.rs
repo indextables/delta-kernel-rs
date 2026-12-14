@@ -792,8 +792,12 @@ pub trait StorageHandler: AsAny {
     ) -> KernelResult<()> {
         cancellation::check_cancelled(token.as_ref())?;
         let files = self.list_from_shallow(path, end)?;
-        cancellation::CancellableIterator::new(files, token)
-            .try_for_each(|file| visit(ShallowFile::Full(&file?)))
+        cancellation::CancellableIterator::new(files, token.clone()).try_for_each(|file| {
+            let file = file?;
+            cancellation::check_cancelled(token.as_ref())?;
+            visit(ShallowFile::Full(&file))
+        })?;
+        cancellation::check_cancelled(token.as_ref())
     }
 
     /// Checks a reference that table content makes to another object, before kernel opens it or
