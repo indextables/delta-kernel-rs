@@ -793,3 +793,57 @@ fn cancelling_in_the_last_shallow_entry_does_not_report_a_complete_listing() {
     assert_eq!(visited, 1);
     assert!(matches!(error.without_backtrace(), KernelError::Cancelled));
 }
+
+struct CancelOnListStart {
+    inner: Arc<dyn StorageHandler>,
+    token: Arc<TestCancellationToken>,
+    pulls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StorageHandler for CancelOnListStart {
+    forward_methods! {
+        fn list_from(path: &Url, end: Option<&Url>) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
+        fn read_files(files: Vec<FileSlice>) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>>;
+        fn copy_atomic(src: &Url, dest: &Url) -> KernelResult<()>;
+        fn put(path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()>;
+        fn head(path: &Url) -> KernelResult<FileMeta>;
+        fn delete(path: &Url) -> KernelResult<()>;
+    }
+
+    fn list_from_shallow(
+        &self,
+        _path: &Url,
+        _end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.token.cancel();
+        let pulls = self.pulls.clone();
+        Ok(Box::new(std::iter::from_fn(move || {
+            pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        })))
+    }
+}
+
+// @spec CORE-DKE-RT-003, CORE-DKE-STO-010
+#[test]
+fn cancellation_during_shallow_listing_setup_prevents_the_first_pull() {
+    let engine = Arc::new(SyncEngine::new());
+    let token = Arc::new(TestCancellationToken::default());
+    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let original =
+        DelegatingEngine::new(engine.clone()).with_storage_handler(Arc::new(CancelOnListStart {
+            inner: engine.storage_handler(),
+            token: token.clone(),
+            pulls: pulls.clone(),
+        }));
+    let cancellable = CancellableEngine::new(&original, token);
+    let from = Url::parse("memory:///table/_delta_log/00000000000000000001").unwrap();
+    let end = Url::parse("memory:///table/_delta_log/00000000000000000002").unwrap();
+    let result = cancellable
+        .storage_handler()
+        .visit_shallow(&from, Some(&end), &mut |_| {
+            panic!("the empty and cancelled listing returned an entry");
+        });
+    assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
+    assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
