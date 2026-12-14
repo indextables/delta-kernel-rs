@@ -794,13 +794,14 @@ fn cancelling_in_the_last_shallow_entry_does_not_report_a_complete_listing() {
     assert!(matches!(error.without_backtrace(), KernelError::Cancelled));
 }
 
-struct CancelOnListStart {
+struct CancelWhenListing {
     inner: Arc<dyn StorageHandler>,
     token: Arc<TestCancellationToken>,
     pulls: Arc<std::sync::atomic::AtomicUsize>,
+    during_pull: bool,
 }
 
-impl StorageHandler for CancelOnListStart {
+impl StorageHandler for CancelWhenListing {
     forward_methods! {
         fn list_from(path: &Url, end: Option<&Url>) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
         fn read_files(files: Vec<FileSlice>) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>>;
@@ -815,11 +816,22 @@ impl StorageHandler for CancelOnListStart {
         _path: &Url,
         _end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-        self.token.cancel();
+        if !self.during_pull {
+            self.token.cancel();
+        }
         let pulls = self.pulls.clone();
+        let token = self.token.clone();
+        let during_pull = self.during_pull;
         Ok(Box::new(std::iter::from_fn(move || {
-            pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            None
+            let index = pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if during_pull && index == 0 {
+                token.cancel();
+                let url =
+                    Url::parse("memory:///table/_delta_log/00000000000000000001.json").unwrap();
+                Some(Ok(FileMeta::new(url, 0, 1)))
+            } else {
+                None
+            }
         })))
     }
 }
@@ -835,6 +847,7 @@ fn cancellation_during_shallow_listing_setup_prevents_the_first_pull() {
             inner: engine.storage_handler(),
             token: token.clone(),
             pulls: pulls.clone(),
+            during_pull: false,
         }));
     let cancellable = CancellableEngine::new(&original, token);
     let from = Url::parse("memory:///table/_delta_log/00000000000000000001").unwrap();
@@ -846,4 +859,31 @@ fn cancellation_during_shallow_listing_setup_prevents_the_first_pull() {
         });
     assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
     assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+// @spec CORE-DKE-RT-003, CORE-DKE-STO-010
+#[test]
+fn cancellation_during_a_shallow_pull_prevents_visiting_the_entry() {
+    let engine = Arc::new(SyncEngine::new());
+    let token = Arc::new(TestCancellationToken::default());
+    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let original =
+        DelegatingEngine::new(engine.clone()).with_storage_handler(Arc::new(CancelWhenListing {
+            inner: engine.storage_handler(),
+            token: token.clone(),
+            pulls: pulls.clone(),
+            during_pull: true,
+        }));
+    let cancellable = CancellableEngine::new(&original, token);
+    let from = Url::parse("memory:///table/_delta_log/00000000000000000001").unwrap();
+    let end = Url::parse("memory:///table/_delta_log/00000000000000000002").unwrap();
+    let result = cancellable
+        .storage_handler()
+        .visit_shallow(&from, Some(&end), None, &mut |_| {
+            Err(KernelError::generic(
+                "visitor was invoked after cancellation",
+            ))
+        });
+    assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");
+    assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
