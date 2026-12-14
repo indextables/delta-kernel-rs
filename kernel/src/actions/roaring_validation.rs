@@ -56,7 +56,11 @@ pub(crate) fn validate_portable_treemap(bytes: &[u8]) -> KernelResult<PortableTr
         ))
     );
     let mut previous_key: Option<u32> = None;
-    let mut dimensions = PortableTreemapDimensions { high_keys: count, containers: 0, body_bytes: 0 };
+    let mut dimensions = PortableTreemapDimensions {
+        high_keys: count,
+        containers: 0,
+        body_bytes: 0,
+    };
     for _ in 0..count {
         let key = reader.u32()?;
         require!(

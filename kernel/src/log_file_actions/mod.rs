@@ -306,27 +306,44 @@ impl LogFileActionReader {
     ///
     /// Returns an error for a non-commit file, invalid version facts, or a failed read.
     // @spec CORE-DKE-KRN-019
-    pub fn discover_commit(&self, engine: &dyn Engine, file: &LogFile) -> KernelResult<CommitDiscoveryFacts> {
-        require!(file.kind() == LogFileKind::Commit, KernelError::unsupported("commit discovery requires a commit file"));
-        static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| Arc::new(StructType::new_unchecked([
-            StructField::nullable(ADD_NAME, StructType::new_unchecked([])),
-            StructField::nullable(REMOVE_NAME, StructType::new_unchecked([])),
-            StructField::nullable(PROTOCOL_NAME, Protocol::to_schema()),
-            StructField::nullable(METADATA_NAME, Metadata::to_schema()),
-        ])));
+    pub fn discover_commit(
+        &self,
+        engine: &dyn Engine,
+        file: &LogFile,
+    ) -> KernelResult<CommitDiscoveryFacts> {
+        require!(
+            file.kind() == LogFileKind::Commit,
+            KernelError::unsupported("commit discovery requires a commit file")
+        );
+        static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+            Arc::new(StructType::new_unchecked([
+                StructField::nullable(ADD_NAME, StructType::new_unchecked([])),
+                StructField::nullable(REMOVE_NAME, StructType::new_unchecked([])),
+                StructField::nullable(PROTOCOL_NAME, Protocol::to_schema()),
+                StructField::nullable(METADATA_NAME, Metadata::to_schema()),
+            ]))
+        });
         let mut out = CommitDiscoveryFacts {
             has_add: false,
             has_remove: false,
-            version: VersionFacts { version: file.version(), ..Default::default() },
+            version: VersionFacts {
+                version: file.version(),
+                ..Default::default()
+            },
         };
         for batch in read_batches(engine, file, SCHEMA.clone()).map_err(|e| not_found(e, file))? {
             let batch = batch.map_err(|e| not_found(e, file))?;
-            let present = |name| batch.has_top_level_value(name).ok_or_else(|| {
-                KernelError::unsupported("the engine cannot report file-action presence")
-            });
+            let present = |name| {
+                batch.has_top_level_value(name).ok_or_else(|| {
+                    KernelError::unsupported("the engine cannot report file-action presence")
+                })
+            };
             out.has_add = out.has_add || present(ADD_NAME)?;
             out.has_remove = out.has_remove || present(REMOVE_NAME)?;
-            let mut facts = VersionFactsVisitor { facts: out.version, domains: &[] };
+            let mut facts = VersionFactsVisitor {
+                facts: out.version,
+                domains: &[],
+            };
             facts.visit_protocol_metadata(batch.as_ref())?;
             out.version = facts.facts;
         }

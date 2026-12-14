@@ -1,8 +1,8 @@
 //! Code relating to parsing and using deletion vectors
 
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::borrow::Cow;
 
 use crc::{CRC_32_ISO_HDLC, Crc};
 use delta_kernel::schema::derive_macro_utils::ToDataType;
@@ -11,8 +11,8 @@ use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::actions::roaring_validation::validate_portable_treemap;
 pub use crate::actions::roaring_validation::PortableTreemapDimensions;
+use crate::actions::roaring_validation::validate_portable_treemap;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::{resolve_table_relative, validate_table_relative};
 use crate::path_encoding::{uri_decode_path, uri_encode_path};
@@ -61,7 +61,11 @@ impl PreparedDeletionVector<'_> {
     ///
     /// Returns a deletion-vector error if Roaring refuses the payload.
     pub fn decode(self) -> Result<RoaringTreemap> {
-        let skip = if self.path.is_none() { INLINE_DELETION_VECTOR_MAGIC_SIZE } else { 0 };
+        let skip = if self.path.is_none() {
+            INLINE_DELETION_VECTOR_MAGIC_SIZE
+        } else {
+            0
+        };
         RoaringTreemap::deserialize_from(&self.bytes[skip..]).map_err(|err| {
             Error::Kernel(KernelError::DeletionVector(match self.path {
                 Some(path) => format!("Failed to deserialize deletion vector for {path}: {err}"),
@@ -671,7 +675,11 @@ impl DeletionVectorDescriptor {
                 let bitmap = &payload[INLINE_DELETION_VECTOR_MAGIC_SIZE..];
                 let dimensions = validate_portable_treemap(bitmap)?;
                 decoded.truncate(size);
-                Ok(PreparedDeletionVector { bytes: Cow::Owned(decoded), path: None, dimensions })
+                Ok(PreparedDeletionVector {
+                    bytes: Cow::Owned(decoded),
+                    path: None,
+                    dimensions,
+                })
             }
             ROARING_BITMAP_NATIVE_MAGIC => Err(Error::Kernel(KernelError::deletion_vector(
                 "Native serialization in inline bitmaps is not yet supported",
@@ -754,13 +762,14 @@ impl DeletionVectorDescriptor {
     ///
     /// Returns an error if the framing, checksum, or portable bitmap structure is invalid.
     // @spec CORE-DKE-MEM-013
-    pub fn prepare_blob<'a>(&self, blob: &'a [u8], path: &'a Url) -> Result<PreparedDeletionVector<'a>> {
-        let size_in_bytes: u32 =
-            self.size_in_bytes
-                .try_into()
-                .map_err(|_| KernelError::DeletionVector(format!(
-                    "size_in_bytes doesn't fit in usize for {path}"
-                )))?;
+    pub fn prepare_blob<'a>(
+        &self,
+        blob: &'a [u8],
+        path: &'a Url,
+    ) -> Result<PreparedDeletionVector<'a>> {
+        let size_in_bytes: u32 = self.size_in_bytes.try_into().map_err(|_| {
+            KernelError::DeletionVector(format!("size_in_bytes doesn't fit in usize for {path}"))
+        })?;
         require!(
             size_in_bytes >= INLINE_DELETION_VECTOR_MAGIC_SIZE as u32,
             Error::Kernel(KernelError::DeletionVector(format!(
@@ -815,7 +824,11 @@ impl DeletionVectorDescriptor {
         );
         let bitmap = &blob[8..crc_start];
         let dimensions = validate_portable_treemap(bitmap)?;
-        Ok(PreparedDeletionVector { bytes: Cow::Borrowed(bitmap), path: Some(path), dimensions })
+        Ok(PreparedDeletionVector {
+            bytes: Cow::Borrowed(bitmap),
+            path: Some(path),
+            dimensions,
+        })
     }
 
     /// Materialize the row indexes of the deletion vector as a `Vec<u64>` in which each element
@@ -2453,7 +2466,11 @@ mod blob_tests {
         assert_eq!(dimensions.containers, 192);
         assert_eq!(dimensions.body_bytes, 640);
         let expected: RoaringTreemap = (0..64u64)
-            .flat_map(|key| (0..16).chain([1 << 16, 2 << 16]).map(move |row| (key << 32) | row))
+            .flat_map(|key| {
+                (0..16)
+                    .chain([1 << 16, 2 << 16])
+                    .map(move |row| (key << 32) | row)
+            })
             .collect();
         assert_eq!(stored.decode().unwrap(), expected);
         assert_eq!(inline.decode().unwrap(), expected);

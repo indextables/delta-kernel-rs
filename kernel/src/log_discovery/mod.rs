@@ -131,7 +131,12 @@ pub enum BoundedCommitStep {
 
 impl BoundedCommitProbe {
     /// Creates the walk after `after`, without reading a checkpoint or sending a request.
-    pub fn new(root: &TableRoot, after: Version, max_commits: u64, max_bytes: u64) -> KernelResult<Self> {
+    pub fn new(
+        root: &TableRoot,
+        after: Version,
+        max_commits: u64,
+        max_bytes: u64,
+    ) -> KernelResult<Self> {
         Ok(Self {
             log_root: root.log_root()?,
             next: after.checked_add(1),
@@ -143,7 +148,9 @@ impl BoundedCommitProbe {
     /// Probes at most one commit. An absent or over-bound commit ends the walk.
     // @spec CORE-DKE-STO-011
     pub fn step(&mut self, engine: &dyn Engine) -> KernelResult<BoundedCommitStep> {
-        let Some(version) = self.next else { return Ok(BoundedCommitStep::Complete) };
+        let Some(version) = self.next else {
+            return Ok(BoundedCommitStep::Complete);
+        };
         let url = commit_url(&self.log_root, version)?;
         let Some(file) = engine.storage_handler().probe(&url)? else {
             self.next = None;

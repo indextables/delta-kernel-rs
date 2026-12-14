@@ -447,8 +447,14 @@ fn stepwise_probe_stops_without_a_request_after_the_over_bound_commit() {
     };
     assert_eq!((first.version, first.file.size), (6, 16));
     assert_eq!(requests.lock().unwrap().probes.len(), 1);
-    assert!(matches!(probe.step(engine.as_ref()).unwrap(), BoundedCommitStep::OverBound(ProbedCommit { version: 7, .. })));
-    assert!(matches!(probe.step(engine.as_ref()).unwrap(), BoundedCommitStep::Complete));
+    assert!(matches!(
+        probe.step(engine.as_ref()).unwrap(),
+        BoundedCommitStep::OverBound(ProbedCommit { version: 7, .. })
+    ));
+    assert!(matches!(
+        probe.step(engine.as_ref()).unwrap(),
+        BoundedCommitStep::Complete
+    ));
     assert_eq!(requests.lock().unwrap().probes.len(), 2);
 }
 
