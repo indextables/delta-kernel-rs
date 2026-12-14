@@ -203,7 +203,10 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
         check_cancelled(Some(&self.cancellation_token))?;
         self.inner.visit_shallow(path, end, &mut |entry| {
             check_cancelled(Some(&self.cancellation_token))?;
-            visit(entry)
+            visit(entry)?;
+            // The visitor may cancel while processing this entry. Check before the inner
+            // handler can pull again, including a final pull to determine exhaustion.
+            check_cancelled(Some(&self.cancellation_token))
         })
     }
 
