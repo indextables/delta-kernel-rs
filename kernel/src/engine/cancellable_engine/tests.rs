@@ -768,3 +768,28 @@ fn declarative_replay_does_not_use_handler_cancellation() {
     assert!(resolution.metadata.is_some());
     assert!(resolution.protocol.is_some());
 }
+
+// @spec CORE-DKE-RT-003, CORE-DKE-STO-010
+#[test]
+fn cancelling_in_the_last_shallow_entry_does_not_report_a_complete_listing() {
+    let engine = SyncEngine::new();
+    let token = Arc::new(TestCancellationToken::default());
+    let cancellable = CancellableEngine::new(&engine, token.clone());
+    let log = try_parse_uri("tests/data/parquet_row_group_skipping")
+        .unwrap()
+        .join("_delta_log/")
+        .unwrap();
+    let from = log.join("00000000000000000000.crc").unwrap();
+    let end = log.join("00000000000000000001").unwrap();
+    let mut visited = 0;
+    let error = cancellable
+        .storage_handler()
+        .visit_shallow(&from, Some(&end), &mut |_| {
+            visited += 1;
+            token.cancel();
+            Ok(())
+        })
+        .expect_err("cancellation stops the listing before its next pull");
+    assert_eq!(visited, 1);
+    assert!(matches!(error.without_backtrace(), KernelError::Cancelled));
+}
