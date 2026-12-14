@@ -1944,6 +1944,39 @@ mod tests {
         assert_eq!(abs_path.as_str(), expected);
     }
 
+    // @spec CORE-SRD-DEL-003
+    #[rstest::rstest]
+    #[case::percent_and_punctuation("p%25 #+", "p%2525%20%23+")]
+    #[case::nested("north/p%2F #+", "north/p%252F%20%23+")]
+    #[case::unicode("café", "caf%C3%A9")]
+    fn relative_dv_reader_and_writer_address_the_literal_prefix(
+        #[case] prefix: &str,
+        #[case] encoded_prefix: &str,
+    ) {
+        let table = Url::parse("s3://bucket/table/").unwrap();
+        let uuid = uuid::Uuid::parse_str("65aa7c91-3872-44f3-acc3-390b2a9e8945").unwrap();
+        let writer = DeletionVectorPath::new_with_uuid(table.clone(), prefix.into(), uuid);
+        let descriptor = DeletionVectorDescriptor::try_new(
+            DeletionVectorStorageType::PersistedRelative,
+            writer.encoded_relative_path(),
+            Some(1),
+            36,
+            2,
+        )
+        .unwrap();
+        let expected = format!("s3://bucket/table/{encoded_prefix}/deletion_vector_{uuid}.bin");
+        assert_eq!(
+            descriptor.absolute_path(&table).unwrap().unwrap().as_str(),
+            expected,
+            "reader URI"
+        );
+        assert_eq!(
+            writer.absolute_path().unwrap().as_str(),
+            expected,
+            "writer URI"
+        );
+    }
+
     #[test]
     fn test_deletion_vector_path_absolute_path_with_known_uuid() {
         // Test with a known UUID to verify exact path construction
