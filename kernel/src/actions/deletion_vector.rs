@@ -559,35 +559,7 @@ impl DeletionVectorDescriptor {
     //  are present, we assert they are the same
     pub fn read(&self, storage: Arc<dyn StorageHandler>, parent: &Url) -> Result<RoaringTreemap> {
         match self.absolute_path(parent)? {
-            None => {
-                let byte_slice = z85::decode(&self.path_or_inline_dv)
-                    .map_err(|_| KernelError::deletion_vector("Failed to decode DV"))?;
-                require!(
-                    byte_slice.len() >= INLINE_DELETION_VECTOR_MAGIC_SIZE,
-                    Error::Kernel(KernelError::deletion_vector(
-                        "Inline deletion vector payload must contain at least 4 bytes"
-                    ))
-                );
-                let magic = slice_to_u32(
-                    &byte_slice[..INLINE_DELETION_VECTOR_MAGIC_SIZE],
-                    Endian::Little,
-                )?;
-                match magic {
-                    ROARING_BITMAP_PORTABLE_MAGIC => {
-                        RoaringTreemap::deserialize_from(&byte_slice[4..]).map_err(|err| {
-                            Error::Kernel(KernelError::DeletionVector(err.to_string()))
-                        })
-                    }
-                    ROARING_BITMAP_NATIVE_MAGIC => {
-                        Err(Error::Kernel(KernelError::deletion_vector(
-                            "Native serialization in inline bitmaps is not yet supported",
-                        )))
-                    }
-                    _ => Err(Error::Kernel(KernelError::DeletionVector(format!(
-                        "Invalid magic {magic}"
-                    )))),
-                }
-            }
+            None => self.decode_inline(),
             Some(path) => {
                 let dv_data = storage.read_small_file((path.clone(), None))?;
                 let offset = self.blob_offset(&path)?;
@@ -600,6 +572,71 @@ impl DeletionVectorDescriptor {
                 })?;
                 self.decode_blob(blob, &path)
             }
+        }
+    }
+
+    /// Decodes an inline deletion vector without storage access.
+    ///
+    /// The descriptor's `pathOrInlineDv` holds the Z85 encoding of `sizeInBytes` bytes: the
+    /// portable Roaring magic followed by the bitmap. Writers pad that payload to a multiple of 4
+    /// bytes before encoding, so the decoded text may extend up to 3 bytes beyond `sizeInBytes`;
+    /// those alignment bytes are ignored. The bitmap within the declared payload is checked with
+    /// the same structural validation as a stored blob before it is decoded, so a repeated bitmap
+    /// key or trailing bytes are refused rather than silently changing the decoded rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelError::DeletionVector`] error if the descriptor is not inline, or for
+    /// invalid Z85 text, a `sizeInBytes` inconsistent with the decoded text, a magic other than
+    /// the portable magic, or a malformed bitmap.
+    pub fn decode_inline(&self) -> Result<RoaringTreemap> {
+        require!(
+            self.storage_type == DeletionVectorStorageType::Inline,
+            Error::Kernel(KernelError::deletion_vector(
+                "Only an inline deletion vector can be decoded without storage"
+            ))
+        );
+        let decoded = z85::decode(&self.path_or_inline_dv)
+            .map_err(|_| KernelError::deletion_vector("Failed to decode DV"))?;
+        let size = usize::try_from(self.size_in_bytes).map_err(|_| {
+            KernelError::DeletionVector(format!(
+                "Inline deletion vector has a negative sizeInBytes {}",
+                self.size_in_bytes
+            ))
+        })?;
+        require!(
+            size >= INLINE_DELETION_VECTOR_MAGIC_SIZE
+                && decoded.len() >= INLINE_DELETION_VECTOR_MAGIC_SIZE,
+            Error::Kernel(KernelError::deletion_vector(
+                "Inline deletion vector payload must contain at least 4 bytes"
+            ))
+        );
+        // The decoded text holds the declared payload, padded at most to the next multiple of 4.
+        require!(
+            decoded.len() >= size && decoded.len() <= size.next_multiple_of(4),
+            Error::Kernel(KernelError::DeletionVector(format!(
+                "Inline deletion vector declares {size} bytes but its text decodes to {}",
+                decoded.len()
+            )))
+        );
+        let payload = &decoded[..size];
+        let magic = slice_to_u32(
+            &payload[..INLINE_DELETION_VECTOR_MAGIC_SIZE],
+            Endian::Little,
+        )?;
+        match magic {
+            ROARING_BITMAP_PORTABLE_MAGIC => {
+                let bitmap = &payload[INLINE_DELETION_VECTOR_MAGIC_SIZE..];
+                validate_portable_treemap(bitmap)?;
+                RoaringTreemap::deserialize_from(bitmap)
+                    .map_err(|err| Error::Kernel(KernelError::DeletionVector(err.to_string())))
+            }
+            ROARING_BITMAP_NATIVE_MAGIC => Err(Error::Kernel(KernelError::deletion_vector(
+                "Native serialization in inline bitmaps is not yet supported",
+            ))),
+            _ => Err(Error::Kernel(KernelError::DeletionVector(format!(
+                "Invalid magic {magic}"
+            )))),
         }
     }
 
