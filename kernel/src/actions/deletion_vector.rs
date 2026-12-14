@@ -13,7 +13,7 @@ use url::Url;
 use crate::actions::roaring_validation::validate_portable_treemap;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::{resolve_table_relative, validate_table_relative};
-use crate::path_encoding::uri_decode_path;
+use crate::path_encoding::{uri_decode_path, uri_encode_path};
 use crate::schema::DataType;
 use crate::snapshot::Snapshot;
 use crate::utils::require;
@@ -139,17 +139,24 @@ impl DeletionVectorPath {
     }
 
     /// Returns the absolute path to the deletion vector file.
+    // @spec CORE-SRD-DEL-003
     pub fn absolute_path(&self) -> KernelResult<Url> {
         let dv_suffix = Self::relative_path(&self.prefix, &self.uuid);
-        self.table_path
-            .join(&dv_suffix)
-            .map_err(|_| KernelError::DeletionVector(format!("invalid path: {dv_suffix}")))
+        resolve_uuid_relative_path(&self.table_path, &dv_suffix)
     }
 
     /// Returns the compressed encoded path for use in descriptor (prefix + z85 encoded UUID).
     pub(crate) fn encoded_relative_path(&self) -> String {
         format!("{}{}", self.prefix, z85::encode(self.uuid.as_bytes()))
     }
+}
+
+/// The UUID-relative path contains a literal writer prefix. Encode its path text before joining
+/// it to the table URL so that percent escapes and URI delimiters stay part of the file name.
+fn resolve_uuid_relative_path(parent: &Url, suffix: &str) -> KernelResult<Url> {
+    parent
+        .join(&uri_encode_path(suffix))
+        .map_err(|_| KernelError::deletion_vector(format!("invalid path: {suffix}")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Deserialize, Serialize)]
@@ -499,14 +506,12 @@ impl DeletionVectorDescriptor {
         Ok(DeletionVectorPath::relative_path(prefix, &uuid))
     }
 
+    // @spec CORE-SRD-DEL-003
     pub fn absolute_path(&self, parent: &Url) -> KernelResult<Option<Url>> {
         match self.storage_type {
             DeletionVectorStorageType::PersistedRelative => {
                 let dv_suffix = self.relative_path()?;
-                let dv_path = parent.join(&dv_suffix).map_err(|_| {
-                    KernelError::DeletionVector(format!("invalid path: {dv_suffix}"))
-                })?;
-                Ok(Some(dv_path))
+                resolve_uuid_relative_path(parent, &dv_suffix).map(Some)
             }
             DeletionVectorStorageType::PersistedAbsolute => {
                 Ok(Some(Url::parse(&self.path_or_inline_dv).map_err(|_| {
@@ -653,7 +658,14 @@ impl DeletionVectorDescriptor {
     /// | 4 bytes       |  CRC-32 (BE)    |
     /// +---------------+-----------------+
     /// ```
-    fn decode_blob(&self, blob: &[u8], path: &Url) -> Result<RoaringTreemap> {
+    ///
+    /// A caller that coalesces reads can supply the exact blob bytes and the resolved path for
+    /// diagnostics. The caller is responsible for checking the reference before reading it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the framing, checksum, or portable bitmap structure is invalid.
+    pub fn decode_blob(&self, blob: &[u8], path: &Url) -> Result<RoaringTreemap> {
         let size_in_bytes: u32 =
             self.size_in_bytes
                 .try_into()
