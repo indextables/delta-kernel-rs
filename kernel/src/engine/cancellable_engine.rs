@@ -198,16 +198,14 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
         &self,
         path: &Url,
         end: Option<&Url>,
+        token: Option<CancellationTokenRef>,
         visit: &mut dyn FnMut(crate::ShallowFile<'_>) -> KernelResult<()>,
     ) -> KernelResult<()> {
-        check_cancelled(Some(&self.cancellation_token))?;
-        self.inner.visit_shallow(path, end, &mut |entry| {
-            check_cancelled(Some(&self.cancellation_token))?;
-            visit(entry)?;
-            // The visitor may cancel while processing this entry. Check before the inner
-            // handler can pull again, including a final pull to determine exhaustion.
-            check_cancelled(Some(&self.cancellation_token))
-        })
+        let token = token.unwrap_or_else(|| self.cancellation_token.clone());
+        check_cancelled(Some(&token))?;
+        self.inner
+            .visit_shallow(path, end, Some(token.clone()), visit)?;
+        check_cancelled(Some(&token))
     }
 
     /// Returns file metadata after checking the default token for cancellation.

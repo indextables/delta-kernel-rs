@@ -456,7 +456,7 @@ impl LogDiscovery {
         let mut had_full_entries = false;
         engine
             .storage_handler()
-            .visit_shallow(&from, Some(&until), &mut |entry| {
+            .visit_shallow(&from, Some(&until), None, &mut |entry| {
                 had_full_entries |= matches!(entry, ShallowFile::Full(_));
                 let Some(path) = parse_shallow_entry(entry, in_delta_log_dir) else {
                     return Ok(());

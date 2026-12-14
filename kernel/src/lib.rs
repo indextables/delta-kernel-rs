@@ -779,13 +779,20 @@ pub trait StorageHandler: AsAny {
     }
 
     /// Visits a shallow listing in order, preserving the original metadata by default.
+    ///
+    /// The token is checked before listing setup and before each pull, including the pull
+    /// that finds the listing exhausted. An overriding handler applies the same checks
+    /// before its requests and visits. An error from the visitor ends the listing.
     fn visit_shallow(
         &self,
         path: &Url,
         end: Option<&Url>,
+        token: Option<CancellationTokenRef>,
         visit: &mut dyn FnMut(ShallowFile<'_>) -> KernelResult<()>,
     ) -> KernelResult<()> {
-        self.list_from_shallow(path, end)?
+        cancellation::check_cancelled(token.as_ref())?;
+        let files = self.list_from_shallow(path, end)?;
+        cancellation::CancellableIterator::new(files, token)
             .try_for_each(|file| visit(ShallowFile::Full(&file?)))
     }
 

@@ -657,9 +657,12 @@ impl StorageHandler for RelativeStorage {
         &self,
         path: &Url,
         end: Option<&Url>,
+        token: Option<crate::CancellationTokenRef>,
         visit: &mut dyn FnMut(crate::ShallowFile<'_>) -> KernelResult<()>,
     ) -> KernelResult<()> {
-        for file in self.0.list_from_shallow(path, end)? {
+        crate::cancellation::check_cancelled(token.as_ref())?;
+        let files = self.0.list_from_shallow(path, end)?;
+        for file in crate::cancellation::CancellableIterator::new(files, token) {
             let file = file?;
             visit(crate::ShallowFile::Relative {
                 name: &name(&file.location),

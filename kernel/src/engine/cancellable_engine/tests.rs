@@ -784,7 +784,7 @@ fn cancelling_in_the_last_shallow_entry_does_not_report_a_complete_listing() {
     let mut visited = 0;
     let error = cancellable
         .storage_handler()
-        .visit_shallow(&from, Some(&end), &mut |_| {
+        .visit_shallow(&from, Some(&end), None, &mut |_| {
             visited += 1;
             token.cancel();
             Ok(())
@@ -841,7 +841,7 @@ fn cancellation_during_shallow_listing_setup_prevents_the_first_pull() {
     let end = Url::parse("memory:///table/_delta_log/00000000000000000002").unwrap();
     let result = cancellable
         .storage_handler()
-        .visit_shallow(&from, Some(&end), &mut |_| {
+        .visit_shallow(&from, Some(&end), None, &mut |_| {
             panic!("the empty and cancelled listing returned an entry");
         });
     assert!(matches!(result, Err(KernelError::Cancelled)), "{result:?}");

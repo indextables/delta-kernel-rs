@@ -197,12 +197,13 @@ impl StorageHandler for MeteredStorageHandler {
         &self,
         path: &Url,
         end: Option<&Url>,
+        token: Option<CancellationTokenRef>,
         visit: &mut dyn FnMut(crate::ShallowFile<'_>) -> KernelResult<()>,
     ) -> KernelResult<()> {
         let operation_id = MetricId::new();
         let start = Instant::now();
         let mut files = 0;
-        let result = self.inner.visit_shallow(path, end, &mut |entry| {
+        let result = self.inner.visit_shallow(path, end, token, &mut |entry| {
             files += 1;
             visit(entry)
         });
