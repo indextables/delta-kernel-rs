@@ -434,6 +434,24 @@ fn probe_stops_at_the_first_commit_over_its_bound(
     assert_eq!(requests.probes.len(), expected_probes);
 }
 
+// @spec CORE-DKE-STO-011
+#[test]
+fn stepwise_probe_stops_without_a_request_after_the_over_bound_commit() {
+    let table = Table::new();
+    table.commits(6..=8);
+    let (engine, requests) = table.engine();
+    let mut probe = BoundedCommitProbe::new(&table.root, 5, 1, u64::MAX).unwrap();
+
+    let BoundedCommitStep::Commit(first) = probe.step(engine.as_ref()).unwrap() else {
+        panic!("commit 6 fits the range");
+    };
+    assert_eq!((first.version, first.file.size), (6, 16));
+    assert_eq!(requests.lock().unwrap().probes.len(), 1);
+    assert!(matches!(probe.step(engine.as_ref()).unwrap(), BoundedCommitStep::OverBound(ProbedCommit { version: 7, .. })));
+    assert!(matches!(probe.step(engine.as_ref()).unwrap(), BoundedCommitStep::Complete));
+    assert_eq!(requests.lock().unwrap().probes.len(), 2);
+}
+
 #[test]
 fn probe_continues_from_the_hint_after_its_limit() {
     let table = Table::new();

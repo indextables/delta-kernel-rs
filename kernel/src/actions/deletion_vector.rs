@@ -2,6 +2,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::borrow::Cow;
 
 use crc::{CRC_32_ISO_HDLC, Crc};
 use delta_kernel::schema::derive_macro_utils::ToDataType;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::actions::roaring_validation::validate_portable_treemap;
+pub use crate::actions::roaring_validation::PortableTreemapDimensions;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::{resolve_table_relative, validate_table_relative};
 use crate::path_encoding::{uri_decode_path, uri_encode_path};
@@ -37,6 +39,37 @@ const ROARING_BITMAP_NATIVE_MAGIC: u32 = 1681511376;
 const PUFFIN_MAGIC: [u8; 4] = [0x50, 0x46, 0x41, 0x31];
 
 const INLINE_DELETION_VECTOR_MAGIC_SIZE: usize = 4;
+
+/// A structurally validated deletion-vector payload ready for deserialization.
+#[derive(Debug)]
+pub struct PreparedDeletionVector<'a> {
+    bytes: Cow<'a, [u8]>,
+    path: Option<&'a Url>,
+    dimensions: PortableTreemapDimensions,
+}
+
+impl PreparedDeletionVector<'_> {
+    /// The size drivers a caller can use to admit Roaring's allocation.
+    pub fn dimensions(&self) -> PortableTreemapDimensions {
+        self.dimensions
+    }
+
+    /// Deserializes the checked payload. With an inline payload, its decoded input is released
+    /// when this method returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deletion-vector error if Roaring refuses the payload.
+    pub fn decode(self) -> Result<RoaringTreemap> {
+        let skip = if self.path.is_none() { INLINE_DELETION_VECTOR_MAGIC_SIZE } else { 0 };
+        RoaringTreemap::deserialize_from(&self.bytes[skip..]).map_err(|err| {
+            Error::Kernel(KernelError::DeletionVector(match self.path {
+                Some(path) => format!("Failed to deserialize deletion vector for {path}: {err}"),
+                None => err.to_string(),
+            }))
+        })
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub enum DeletionVectorStorageType {
@@ -589,13 +622,23 @@ impl DeletionVectorDescriptor {
     /// invalid Z85 text, a `sizeInBytes` inconsistent with the decoded text, a magic other than
     /// the portable magic, or a malformed bitmap.
     pub fn decode_inline(&self) -> Result<RoaringTreemap> {
+        self.prepare_inline()?.decode()
+    }
+
+    /// Checks inline Z85 framing and bitmap structure without deserializing the treemap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deletion-vector error for invalid inline framing or bitmap structure.
+    // @spec CORE-DKE-MEM-012, CORE-DKE-MEM-013
+    pub fn prepare_inline(&self) -> Result<PreparedDeletionVector<'static>> {
         require!(
             self.storage_type == DeletionVectorStorageType::Inline,
             Error::Kernel(KernelError::deletion_vector(
                 "Only an inline deletion vector can be decoded without storage"
             ))
         );
-        let decoded = z85::decode(&self.path_or_inline_dv)
+        let mut decoded = z85::decode(&self.path_or_inline_dv)
             .map_err(|_| KernelError::deletion_vector("Failed to decode DV"))?;
         let size = usize::try_from(self.size_in_bytes).map_err(|_| {
             KernelError::DeletionVector(format!(
@@ -626,9 +669,9 @@ impl DeletionVectorDescriptor {
         match magic {
             ROARING_BITMAP_PORTABLE_MAGIC => {
                 let bitmap = &payload[INLINE_DELETION_VECTOR_MAGIC_SIZE..];
-                validate_portable_treemap(bitmap)?;
-                RoaringTreemap::deserialize_from(bitmap)
-                    .map_err(|err| Error::Kernel(KernelError::DeletionVector(err.to_string())))
+                let dimensions = validate_portable_treemap(bitmap)?;
+                decoded.truncate(size);
+                Ok(PreparedDeletionVector { bytes: Cow::Owned(decoded), path: None, dimensions })
             }
             ROARING_BITMAP_NATIVE_MAGIC => Err(Error::Kernel(KernelError::deletion_vector(
                 "Native serialization in inline bitmaps is not yet supported",
@@ -702,12 +745,28 @@ impl DeletionVectorDescriptor {
     ///
     /// Returns an error if the framing, checksum, or portable bitmap structure is invalid.
     pub fn decode_blob(&self, blob: &[u8], path: &Url) -> Result<RoaringTreemap> {
+        self.prepare_blob(blob, path)?.decode()
+    }
+
+    /// Checks an already-read stored frame and borrows its bitmap without deserializing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the framing, checksum, or portable bitmap structure is invalid.
+    // @spec CORE-DKE-MEM-013
+    pub fn prepare_blob<'a>(&self, blob: &'a [u8], path: &'a Url) -> Result<PreparedDeletionVector<'a>> {
         let size_in_bytes: u32 =
             self.size_in_bytes
                 .try_into()
-                .or(Err(KernelError::DeletionVector(format!(
+                .map_err(|_| KernelError::DeletionVector(format!(
                     "size_in_bytes doesn't fit in usize for {path}"
-                ))))?;
+                )))?;
+        require!(
+            size_in_bytes >= INLINE_DELETION_VECTOR_MAGIC_SIZE as u32,
+            Error::Kernel(KernelError::DeletionVector(format!(
+                "Deletion vector for {path} cannot contain its magic in {size_in_bytes} bytes"
+            )))
+        );
         let crc_start = 4 + size_in_bytes as usize;
         require!(
             blob.len() >= 8,
@@ -755,12 +814,8 @@ impl DeletionVectorDescriptor {
             )))
         );
         let bitmap = &blob[8..crc_start];
-        validate_portable_treemap(bitmap)?;
-        Ok(RoaringTreemap::deserialize_from(bitmap).map_err(|err| {
-            KernelError::DeletionVector(format!(
-                "Failed to deserialize deletion vector for {path}: {err}"
-            ))
-        })?)
+        let dimensions = validate_portable_treemap(bitmap)?;
+        Ok(PreparedDeletionVector { bytes: Cow::Borrowed(bitmap), path: Some(path), dimensions })
     }
 
     /// Materialize the row indexes of the deletion vector as a `Vec<u64>` in which each element
@@ -2364,6 +2419,44 @@ mod blob_tests {
             size_in_bytes: stored.size_in_bytes,
             cardinality: stored.cardinality,
         }
+    }
+
+    // @spec CORE-DKE-KRN-016, CORE-DKE-MEM-012, CORE-DKE-MEM-013
+    #[test]
+    fn prepared_inline_and_stored_vectors_report_the_same_dimensions() {
+        // GIVEN: each high key holds one run container and two arrays.
+        let mut bitmap = 64u64.to_le_bytes().to_vec();
+        for high_key in 0..64u32 {
+            bitmap.extend(high_key.to_le_bytes());
+            bitmap.extend((12_347u32 | (2 << 16)).to_le_bytes());
+            bitmap.push(1);
+            for (key, cardinality_minus_one) in [(0u16, 15u16), (1, 0), (2, 0)] {
+                bitmap.extend(key.to_le_bytes());
+                bitmap.extend(cardinality_minus_one.to_le_bytes());
+            }
+            for field in [1u16, 0, 15, 0, 0] {
+                bitmap.extend(field.to_le_bytes());
+            }
+        }
+        let (stored, frame) = crafted_blob(&bitmap);
+        let inline = inline_descriptor(&stored, &frame);
+        let path = Url::parse("file:///deletion_vector.bin").unwrap();
+
+        // WHEN: each descriptor validates and prepares its payload for the decoder.
+        let stored = stored.prepare_blob(&frame, &path).unwrap();
+        let inline = inline.prepare_inline().unwrap();
+
+        // THEN: they report identical dimensions and decode to the same rows.
+        let dimensions = inline.dimensions();
+        assert_eq!(stored.dimensions(), dimensions);
+        assert_eq!(dimensions.high_keys, 64);
+        assert_eq!(dimensions.containers, 192);
+        assert_eq!(dimensions.body_bytes, 640);
+        let expected: RoaringTreemap = (0..64u64)
+            .flat_map(|key| (0..16).chain([1 << 16, 2 << 16]).map(move |row| (key << 32) | row))
+            .collect();
+        assert_eq!(stored.decode().unwrap(), expected);
+        assert_eq!(inline.decode().unwrap(), expected);
     }
 
     // @spec CORE-DKE-KRN-017

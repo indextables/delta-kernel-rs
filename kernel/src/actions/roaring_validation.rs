@@ -13,6 +13,17 @@
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
+/// Size drivers of a validated portable treemap, before deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortableTreemapDimensions {
+    /// Number of 32-bit bitmaps in the treemap.
+    pub high_keys: u64,
+    /// Total number of containers across those bitmaps.
+    pub containers: u64,
+    /// Total encoded length of the container bodies, excluding their descriptions and offsets.
+    pub body_bytes: u64,
+}
+
 /// A 32-bit bitmap whose header names run containers.
 const SERIAL_COOKIE: u32 = 12347;
 /// A 32-bit bitmap without run containers.
@@ -34,7 +45,7 @@ const MIN_ENTRY_BYTES: usize = 4 + 8;
 /// Refuses a count larger than the remaining bytes can describe, a bitmap with more than 65,536
 /// containers, a high key (of a bitmap, or of a container within one) not strictly greater than
 /// the one before, and input left over after the last bitmap.
-pub(crate) fn validate_portable_treemap(bytes: &[u8]) -> KernelResult<()> {
+pub(crate) fn validate_portable_treemap(bytes: &[u8]) -> KernelResult<PortableTreemapDimensions> {
     let mut reader = Reader { bytes, at: 0 };
     let count = reader.u64()?;
     require!(
@@ -45,6 +56,7 @@ pub(crate) fn validate_portable_treemap(bytes: &[u8]) -> KernelResult<()> {
         ))
     );
     let mut previous_key: Option<u32> = None;
+    let mut dimensions = PortableTreemapDimensions { high_keys: count, containers: 0, body_bytes: 0 };
     for _ in 0..count {
         let key = reader.u32()?;
         require!(
@@ -52,7 +64,9 @@ pub(crate) fn validate_portable_treemap(bytes: &[u8]) -> KernelResult<()> {
             invalid(format!("bitmap high key {key} does not increase"))
         );
         previous_key = Some(key);
-        validate_bitmap(&mut reader)?;
+        let (containers, body_bytes) = validate_bitmap(&mut reader)?;
+        dimensions.containers += containers as u64;
+        dimensions.body_bytes += body_bytes as u64;
     }
     require!(
         reader.remaining() == 0,
@@ -61,11 +75,11 @@ pub(crate) fn validate_portable_treemap(bytes: &[u8]) -> KernelResult<()> {
             reader.remaining()
         ))
     );
-    Ok(())
+    Ok(dimensions)
 }
 
 /// Walks one portable 32-bit bitmap.
-fn validate_bitmap(reader: &mut Reader<'_>) -> KernelResult<()> {
+fn validate_bitmap(reader: &mut Reader<'_>) -> KernelResult<(usize, usize)> {
     let cookie = reader.u32()?;
     let (containers, run_flags, has_offsets) = if cookie & 0xFFFF == SERIAL_COOKIE {
         let containers = (cookie >> 16) as usize + 1;
@@ -93,6 +107,7 @@ fn validate_bitmap(reader: &mut Reader<'_>) -> KernelResult<()> {
     if has_offsets {
         reader.take(containers * 4)?;
     }
+    let body_start = reader.at;
     let mut previous_key: Option<u16> = None;
     for (index, description) in descriptions.as_chunks::<4>().0.iter().enumerate() {
         let key = u16::from_le_bytes([description[0], description[1]]);
@@ -112,7 +127,7 @@ fn validate_bitmap(reader: &mut Reader<'_>) -> KernelResult<()> {
             reader.take(cardinality * 2)?;
         }
     }
-    Ok(())
+    Ok((containers, reader.at - body_start))
 }
 
 struct Reader<'a> {

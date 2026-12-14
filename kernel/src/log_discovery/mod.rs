@@ -111,6 +111,56 @@ pub struct ProbedCommit {
     pub file: FileMeta,
 }
 
+/// A bounded by-name walk whose caller consumes each probe response before advancing.
+pub struct BoundedCommitProbe {
+    log_root: Url,
+    next: Option<Version>,
+    remaining_commits: u64,
+    remaining_bytes: u64,
+}
+
+/// One result of a bounded by-name walk.
+pub enum BoundedCommitStep {
+    /// The next commit fits the bound.
+    Commit(ProbedCommit),
+    /// The next commit is the first outside the bound. The walk is complete.
+    OverBound(ProbedCommit),
+    /// The next commit is absent, or the walk has already completed.
+    Complete,
+}
+
+impl BoundedCommitProbe {
+    /// Creates the walk after `after`, without reading a checkpoint or sending a request.
+    pub fn new(root: &TableRoot, after: Version, max_commits: u64, max_bytes: u64) -> KernelResult<Self> {
+        Ok(Self {
+            log_root: root.log_root()?,
+            next: after.checked_add(1),
+            remaining_commits: max_commits,
+            remaining_bytes: max_bytes,
+        })
+    }
+
+    /// Probes at most one commit. An absent or over-bound commit ends the walk.
+    // @spec CORE-DKE-STO-011
+    pub fn step(&mut self, engine: &dyn Engine) -> KernelResult<BoundedCommitStep> {
+        let Some(version) = self.next else { return Ok(BoundedCommitStep::Complete) };
+        let url = commit_url(&self.log_root, version)?;
+        let Some(file) = engine.storage_handler().probe(&url)? else {
+            self.next = None;
+            return Ok(BoundedCommitStep::Complete);
+        };
+        let commit = ProbedCommit { version, file };
+        if self.remaining_commits == 0 || commit.file.size > self.remaining_bytes {
+            self.next = None;
+            return Ok(BoundedCommitStep::OverBound(commit));
+        }
+        self.next = version.checked_add(1);
+        self.remaining_commits -= 1;
+        self.remaining_bytes -= commit.file.size;
+        Ok(BoundedCommitStep::Commit(commit))
+    }
+}
+
 /// The log files [`LogDiscovery::run`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

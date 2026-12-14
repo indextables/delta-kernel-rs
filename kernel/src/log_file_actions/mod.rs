@@ -119,6 +119,16 @@ pub struct LogFileRead {
     pub batches: Box<dyn KernelResultIterator<LogFileActions>>,
 }
 
+/// Action presence and version facts discovered without projecting file-action fields.
+pub struct CommitDiscoveryFacts {
+    /// The commit holds a non-null `add` action.
+    pub has_add: bool,
+    /// The commit holds a non-null `remove` action.
+    pub has_remove: bool,
+    /// The commit's protocol and metadata actions, if present.
+    pub version: VersionFacts,
+}
+
 /// The actions of one batch of a log file.
 pub struct LogFileActions {
     /// The batch's `add` and `remove` actions.
@@ -287,6 +297,40 @@ impl LogFileActionReader {
             root: root.clone(),
             selection,
         }
+    }
+
+    /// Discovers the kinds of file actions and the version facts in a commit. The Add and Remove
+    /// columns have no projected fields. Call [`Self::read`] to validate their contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-commit file, invalid version facts, or a failed read.
+    // @spec CORE-DKE-KRN-019
+    pub fn discover_commit(&self, engine: &dyn Engine, file: &LogFile) -> KernelResult<CommitDiscoveryFacts> {
+        require!(file.kind() == LogFileKind::Commit, KernelError::unsupported("commit discovery requires a commit file"));
+        static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| Arc::new(StructType::new_unchecked([
+            StructField::nullable(ADD_NAME, StructType::new_unchecked([])),
+            StructField::nullable(REMOVE_NAME, StructType::new_unchecked([])),
+            StructField::nullable(PROTOCOL_NAME, Protocol::to_schema()),
+            StructField::nullable(METADATA_NAME, Metadata::to_schema()),
+        ])));
+        let mut out = CommitDiscoveryFacts {
+            has_add: false,
+            has_remove: false,
+            version: VersionFacts { version: file.version(), ..Default::default() },
+        };
+        for batch in read_batches(engine, file, SCHEMA.clone()).map_err(|e| not_found(e, file))? {
+            let batch = batch.map_err(|e| not_found(e, file))?;
+            let present = |name| batch.has_top_level_value(name).ok_or_else(|| {
+                KernelError::unsupported("the engine cannot report file-action presence")
+            });
+            out.has_add = out.has_add || present(ADD_NAME)?;
+            out.has_remove = out.has_remove || present(REMOVE_NAME)?;
+            let mut facts = VersionFactsVisitor { facts: out.version, domains: &[] };
+            facts.visit_protocol_metadata(batch.as_ref())?;
+            out.version = facts.facts;
+        }
+        Ok(out)
     }
 
     /// Reads `file`, a commit, checkpoint part, V2 checkpoint, or sidecar.
