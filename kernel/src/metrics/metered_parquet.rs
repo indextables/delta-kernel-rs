@@ -61,6 +61,14 @@ impl MeteredParquetHandler {
 }
 
 impl ParquetHandler for MeteredParquetHandler {
+    fn open_checkpoint_replay(
+        &self,
+        file: &FileMeta,
+        classic: bool,
+    ) -> KernelResult<Option<Box<dyn crate::log_state_replay::CheckpointReader>>> {
+        self.inner.open_checkpoint_replay(file, classic)
+    }
+
     fn read_parquet_files(
         &self,
         files: &[FileMeta],

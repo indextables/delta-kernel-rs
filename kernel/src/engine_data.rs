@@ -652,6 +652,14 @@ pub trait EngineData: AsAny {
     /// each non-leaf element of the path must be a struct field at that level.
     fn has_field(&self, name: &ColumnName) -> bool;
 
+    /// Whether any row contains a non-null value at a top-level field, including a struct.
+    ///
+    /// An engine can return `None` if it cannot report the validity of the field independently
+    /// of its leaves.
+    fn has_top_level_value(&self, _name: &str) -> Option<bool> {
+        None
+    }
+
     /// Returns the selected column's own logical nullness flag for each row.
     ///
     /// Paths use the same field names as [`Self::visit_rows`] and [`Self::has_field`], and may

@@ -252,6 +252,15 @@ impl JsonHandler for ReadHandler<dyn JsonHandler> {
 }
 
 impl ParquetHandler for ReadHandler<dyn ParquetHandler> {
+    fn open_checkpoint_replay(
+        &self,
+        file: &FileMeta,
+        classic: bool,
+    ) -> KernelResult<Option<Box<dyn crate::log_state_replay::CheckpointReader>>> {
+        check_cancelled(Some(&self.cancellation_token))?;
+        self.inner.open_checkpoint_replay(file, classic)
+    }
+
     cancellable_read_pair! {
         /// Reads projected Parquet batches using a per-call token or the default token.
         fn read_parquet_files, read_parquet_files_with_cancellation(

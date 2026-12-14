@@ -390,6 +390,14 @@ impl EngineData for ArrowEngineData {
         true
     }
 
+    fn has_top_level_value(&self, name: &str) -> Option<bool> {
+        Some(
+            self.data
+                .column_by_name(name)
+                .is_some_and(|column| column.null_count() < column.len()),
+        )
+    }
+
     #[cfg(feature = "declarative-plans")]
     fn is_null(&self, name: &ColumnName) -> KernelResult<Vec<bool>> {
         let (first, rest) = name

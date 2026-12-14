@@ -1304,6 +1304,18 @@ pub trait ParquetHandler: AsAny {
     /// [`ColumnMetadataKey::ParquetFieldId`]: crate::schema::ColumnMetadataKey::ParquetFieldId
     fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter>;
 
+    /// Opens a checkpoint for sequential reads with a fresh projection per row group.
+    ///
+    /// Engines without this capability may return `None`. Selective replay then uses the
+    /// regular batch iterator with a single projection.
+    fn open_checkpoint_replay(
+        &self,
+        _file: &FileMeta,
+        _classic: bool,
+    ) -> KernelResult<Option<Box<dyn log_state_replay::CheckpointReader>>> {
+        Ok(None)
+    }
+
     /// Cancellation-aware variant of [`read_parquet_footer`].
     ///
     /// Implementations must follow the [Engine operation cancellation contract]. The provided
