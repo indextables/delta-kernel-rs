@@ -578,11 +578,10 @@ impl DeletionVectorDescriptor {
     /// Decodes an inline deletion vector without storage access.
     ///
     /// The descriptor's `pathOrInlineDv` holds the Z85 encoding of `sizeInBytes` bytes: the
-    /// portable Roaring magic followed by the bitmap. Writers pad that payload to a multiple of 4
-    /// bytes before encoding, so the decoded text may extend up to 3 bytes beyond `sizeInBytes`;
-    /// those alignment bytes are ignored. The bitmap within the declared payload is checked with
-    /// the same structural validation as a stored blob before it is decoded, so a repeated bitmap
-    /// key or trailing bytes are refused rather than silently changing the decoded rows.
+    /// portable Roaring magic followed by the bitmap. The decoded text may hold the exact payload
+    /// or include padding to the next multiple of 4 bytes. The bitmap within the declared payload
+    /// gets the same structural validation as a stored blob before it is decoded. Repeated bitmap
+    /// keys and trailing bytes return errors.
     ///
     /// # Errors
     ///
@@ -611,9 +610,9 @@ impl DeletionVectorDescriptor {
                 "Inline deletion vector payload must contain at least 4 bytes"
             ))
         );
-        // The decoded text holds the declared payload, padded at most to the next multiple of 4.
+        // A padded payload must end on the four-byte alignment boundary.
         require!(
-            decoded.len() >= size && decoded.len() <= size.next_multiple_of(4),
+            decoded.len() == size || decoded.len() == size.next_multiple_of(4),
             Error::Kernel(KernelError::DeletionVector(format!(
                 "Inline deletion vector declares {size} bytes but its text decodes to {}",
                 decoded.len()
@@ -2413,6 +2412,31 @@ mod blob_tests {
         let error = inline
             .read(storage, &path)
             .expect_err("the size truncates the bitmap");
+        assert!(matches!(
+            &error,
+            Error::Kernel(KernelError::DeletionVector(_))
+        ));
+    }
+
+    // @spec CORE-DKE-KRN-016
+    #[test]
+    fn inline_vector_refuses_partial_alignment_padding() {
+        let expected = RoaringTreemap::from_iter([1u64]);
+        let mut bitmap = Vec::new();
+        expected.serialize_into(&mut bitmap).unwrap();
+        let (stored, blob) = crafted_blob(&bitmap);
+        let mut inline = inline_descriptor(&stored, &blob);
+        let mut payload = blob[4..blob.len() - 4].to_vec();
+        assert_eq!(payload.len() % 4, 2);
+
+        inline.path_or_inline_dv = z85::encode(&payload);
+        assert_eq!(inline.decode_inline().unwrap(), expected);
+
+        payload.push(0xa5);
+        inline.path_or_inline_dv = z85::encode(&payload);
+        let error = inline
+            .decode_inline()
+            .expect_err("one extra byte cannot align this two-byte tail");
         assert!(matches!(
             &error,
             Error::Kernel(KernelError::DeletionVector(_))
