@@ -843,7 +843,7 @@ fn cancellation_during_shallow_listing_setup_prevents_the_first_pull() {
     let token = Arc::new(TestCancellationToken::default());
     let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let original =
-        DelegatingEngine::new(engine.clone()).with_storage_handler(Arc::new(CancelOnListStart {
+        DelegatingEngine::new(engine.clone()).with_storage_handler(Arc::new(CancelWhenListing {
             inner: engine.storage_handler(),
             token: token.clone(),
             pulls: pulls.clone(),
