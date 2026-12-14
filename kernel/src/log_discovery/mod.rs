@@ -24,7 +24,8 @@ use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::utils::require;
 use crate::{
-    Engine, FileMeta, FileSize, KernelError, KernelResult, ReferenceKind, TableRoot, Version,
+    Engine, FileMeta, FileSize, KernelError, KernelResult, KernelResultIterator, ReferenceKind,
+    TableRoot, Version,
 };
 
 /// Where [`LogDiscovery`] finds the checkpoint it starts from.
@@ -251,25 +252,20 @@ impl LogDiscovery {
             CheckpointSource::None => (0, None, None),
         };
         let list_start = self.original_from.map_or(start, |from| from.min(start));
-        let listed = list_shallow(storage.as_ref(), log_root, list_start, self.end)?;
         let handling = if known_parts.is_some() {
             CheckpointHandling::Ignore
         } else {
             CheckpointHandling::Adopt
         };
-        let mut segment = LogSegmentFiles::build_log_segment_files(
-            listed
-                .iter()
-                .filter(|path| path.version >= start)
-                .cloned()
-                .map(Ok),
-            vec![],
+        let (mut segment, mut original_commits) = listed_segment(
+            storage.as_ref(),
+            log_root,
+            list_start,
             start,
             self.end,
+            self.original_from,
             handling,
         )?;
-
-        let mut recovered_from = None;
         if let Some((hint, on_missing)) = hint
             && segment.checkpoint_parts.is_empty()
         {
@@ -284,27 +280,25 @@ impl LogDiscovery {
                         hint_version = hint.version,
                         "_last_checkpoint names a missing checkpoint; recovering an older one"
                     );
-                    let older = recover_older(storage.as_ref(), log_root, hint.version, self.end)?;
-                    recovered_from = Some(older);
+                    (segment, original_commits) = recover_older(
+                        storage.as_ref(),
+                        log_root,
+                        hint.version,
+                        self.end,
+                        self.original_from,
+                    )?;
                 }
             }
         }
-        let (checkpoint_parts, commits, all_listed) = match recovered_from {
-            Some((segment, all)) => (
-                segment.checkpoint_parts,
-                segment.ascending_commit_files,
-                all,
-            ),
-            None => {
-                let parts = std::mem::take(&mut segment.checkpoint_parts);
-                (parts, segment.ascending_commit_files, listed)
-            }
-        };
-        let checkpoint_parts = match known_parts {
-            Some(parts) => parts,
-            None => checkpoint_parts.into_iter().map(to_log_file).collect(),
-        };
-        let commits: Vec<LogFile> = commits
+        let checkpoint_parts = known_parts.unwrap_or_else(|| {
+            segment
+                .checkpoint_parts
+                .into_iter()
+                .map(to_log_file)
+                .collect()
+        });
+        let commits: Vec<LogFile> = segment
+            .ascending_commit_files
             .into_iter()
             .filter(|c| c.file_type == LogPathFileType::Commit)
             .map(to_log_file)
@@ -316,18 +310,7 @@ impl LogDiscovery {
             KernelError::MissingVersion(0)
         );
         let latest = files.version().ok_or(KernelError::EmptyLog)?;
-        let original_commits = match self.original_from {
-            Some(from) => all_listed
-                .into_iter()
-                .filter(|p| {
-                    p.file_type == LogPathFileType::Commit
-                        && p.version >= from
-                        && p.version <= latest
-                })
-                .map(to_log_file)
-                .collect(),
-            None => vec![],
-        };
+        original_commits.retain(|commit| commit.version() <= latest);
         validate_window(&original_commits, self.original_from, latest)?;
         Ok(DiscoveredLog {
             files,
@@ -501,8 +484,13 @@ impl LogDiscovery {
                     match storage.probe(part.location())? {
                         Some(meta) => present.push(LogFile::from_file_meta(meta)?),
                         None => {
-                            let (segment, _) =
-                                recover_older(storage.as_ref(), log_root, hint.version, self.end)?;
+                            let (segment, _) = recover_older(
+                                storage.as_ref(),
+                                log_root,
+                                hint.version,
+                                self.end,
+                                None,
+                            )?;
                             return Ok(segment
                                 .checkpoint_parts
                                 .into_iter()
@@ -633,14 +621,14 @@ fn hinted_parts(
     }
 }
 
-/// Finds the newest complete checkpoint below `hinted` (or none) and lists from it, returning the
-/// selected files and every file listed from it.
+/// Finds the newest complete checkpoint below `hinted` (or none) and lists from it.
 fn recover_older(
     storage: &dyn crate::StorageHandler,
     log_root: &Url,
     hinted: Version,
     end: Option<Version>,
-) -> KernelResult<(LogSegmentFiles, Vec<ParsedLogPath>)> {
+    original_from: Option<Version>,
+) -> KernelResult<(LogSegmentFiles, Vec<LogFile>)> {
     let below = match hinted.checked_sub(1) {
         Some(below) => {
             LogSegmentFiles::list_with_backward_checkpoint_scan(storage, log_root, vec![], below)?
@@ -651,15 +639,45 @@ fn recover_older(
         .checkpoint_parts
         .first()
         .map_or(0, |part| part.version);
-    let listed = list_shallow(storage, log_root, start, end)?;
-    let segment = LogSegmentFiles::build_log_segment_files(
-        listed.iter().cloned().map(Ok),
-        vec![],
+    listed_segment(
+        storage,
+        log_root,
+        start,
         start,
         end,
+        original_from,
         CheckpointHandling::Adopt,
-    )?;
-    Ok((segment, listed))
+    )
+}
+
+/// Feed the listing directly into checkpoint selection. Only an explicitly requested
+/// window needs a copy, since its commits survive even when a checkpoint covers them.
+// @spec CORE-DKE-STO-005, CORE-SRD-DLT-1125
+fn listed_segment(
+    storage: &dyn crate::StorageHandler,
+    log_root: &Url,
+    list_start: Version,
+    replay_start: Version,
+    end: Option<Version>,
+    original_from: Option<Version>,
+    handling: CheckpointHandling,
+) -> KernelResult<(LogSegmentFiles, Vec<LogFile>)> {
+    let mut originals = Vec::new();
+    let files = list_shallow(storage, log_root, list_start, end)?.filter_map(|entry| {
+        let path = match entry {
+            Ok(path) => path,
+            Err(error) => return Some(Err(error)),
+        };
+        if original_from
+            .is_some_and(|from| path.version >= from && path.file_type == LogPathFileType::Commit)
+        {
+            originals.push(to_log_file(path.clone()));
+        }
+        (path.version >= replay_start).then_some(Ok(path))
+    });
+    let segment =
+        LogSegmentFiles::build_log_segment_files(files, vec![], replay_start, end, handling)?;
+    Ok((segment, originals))
 }
 
 /// Lists the log's versioned files from `start` through `end` without descending into its
@@ -669,22 +687,19 @@ fn list_shallow(
     log_root: &Url,
     start: Version,
     end: Option<Version>,
-) -> KernelResult<Vec<ParsedLogPath>> {
+) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
     let from = log_root.join(&format!("{start:020}"))?;
     let until = match end {
         Some(end) if end < Version::MAX => log_root.join(&format!("{:020}", end + 1))?,
         _ => log_root.join(":")?,
     };
-    let mut listed = Vec::new();
-    for file in storage.list_from_shallow(&from, Some(&until))? {
-        if let Some(path) = ParsedLogPath::new(file?)
-            && path.should_list()
-            && end.is_none_or(|end| path.version <= end)
-        {
-            listed.push(path);
-        }
-    }
-    Ok(listed)
+    let files = storage.list_from_shallow(&from, Some(&until))?;
+    Ok(files.filter_map(move |entry| match entry {
+        Ok(meta) => ParsedLogPath::new(meta)
+            .filter(|path| path.should_list() && end.is_none_or(|end| path.version <= end))
+            .map(Ok),
+        Err(error) => Some(Err(error)),
+    }))
 }
 
 fn commit_url(log_root: &Url, version: Version) -> KernelResult<Url> {

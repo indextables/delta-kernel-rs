@@ -220,9 +220,8 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
         // Every valid log path starts with a zero-padded 20-digit version.
         let version = parse_numeric_path_part::<Version>(version, VERSION_LEN)?;
 
-        // Every valid log path has a file extension as its last part. Return None if it's missing.
-        let split: Vec<_> = split.collect();
-        let extension = split.last()?.to_string();
+        // Every valid log path has a file extension as its last part.
+        let extension = split.clone().next_back()?.to_owned();
 
         // this check determines if we're in the delta log dir, or in the staged commits dir. The
         // check is:
@@ -246,42 +245,46 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
             )
         };
 
-        // Parse the file type, based on the number of remaining parts
-        let file_type = match split.as_slice() {
-            ["json"] if in_delta_log_dir => LogPathFileType::Commit,
-            [uuid, "json"] if in_staged_commits_dir => {
-                // staged commits like _delta_log/_staged_commits/00000000000000000000.{uuid}.json
-                match parse_path_part::<String>(uuid, UUID_PART_LEN) {
-                    Some(_uuid) => LogPathFileType::StagedCommit,
-                    None => LogPathFileType::Unknown,
+        // Published commits have one suffix component. Most log entries can
+        // take this path without collecting the other checkpoint name forms.
+        let file_type = if in_delta_log_dir && split.clone().eq(["json"]) {
+            LogPathFileType::Commit
+        } else {
+            match split.collect::<Vec<_>>().as_slice() {
+                [uuid, "json"] if in_staged_commits_dir => {
+                    // staged commits like _delta_log/_staged_commits/00000000000000000000.{uuid}.json
+                    match parse_path_part::<String>(uuid, UUID_PART_LEN) {
+                        Some(_uuid) => LogPathFileType::StagedCommit,
+                        None => LogPathFileType::Unknown,
+                    }
                 }
-            }
-            ["crc"] if in_delta_log_dir => LogPathFileType::Crc,
-            ["checkpoint", "parquet"] if in_delta_log_dir => LogPathFileType::ClassicCheckpoint,
-            ["checkpoint", uuid, "json" | "parquet"] if in_delta_log_dir => {
-                parse_path_part::<String>(uuid, UUID_PART_LEN)?;
-                LogPathFileType::UuidCheckpoint
-            }
-            [hi, "compacted", "json"] if in_delta_log_dir => {
-                let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
-                LogPathFileType::CompactedCommit { hi }
-            }
-            ["checkpoint", part_num, num_parts, "parquet"] if in_delta_log_dir => {
-                let part_num = parse_numeric_path_part(part_num, MULTIPART_PART_LEN)?;
-                let num_parts = parse_numeric_path_part(num_parts, MULTIPART_PART_LEN)?;
+                ["crc"] if in_delta_log_dir => LogPathFileType::Crc,
+                ["checkpoint", "parquet"] if in_delta_log_dir => LogPathFileType::ClassicCheckpoint,
+                ["checkpoint", uuid, "json" | "parquet"] if in_delta_log_dir => {
+                    parse_path_part::<String>(uuid, UUID_PART_LEN)?;
+                    LogPathFileType::UuidCheckpoint
+                }
+                [hi, "compacted", "json"] if in_delta_log_dir => {
+                    let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
+                    LogPathFileType::CompactedCommit { hi }
+                }
+                ["checkpoint", part_num, num_parts, "parquet"] if in_delta_log_dir => {
+                    let part_num = parse_numeric_path_part(part_num, MULTIPART_PART_LEN)?;
+                    let num_parts = parse_numeric_path_part(num_parts, MULTIPART_PART_LEN)?;
 
-                // A valid part_num must be in the range [1, num_parts]
-                if !(0 < part_num && part_num <= num_parts) {
-                    return None;
+                    // A valid part_num must be in the range [1, num_parts]
+                    if !(0 < part_num && part_num <= num_parts) {
+                        return None;
+                    }
+                    LogPathFileType::MultiPartCheckpoint {
+                        part_num,
+                        num_parts,
+                    }
                 }
-                LogPathFileType::MultiPartCheckpoint {
-                    part_num,
-                    num_parts,
-                }
-            }
 
-            // Unrecognized log paths are allowed, so long as they have a valid version.
-            _ => LogPathFileType::Unknown,
+                // Unrecognized log paths are allowed, so long as they have a valid version.
+                _ => LogPathFileType::Unknown,
+            }
         };
         Some(ParsedLogPath {
             location,

@@ -360,6 +360,9 @@ impl ListingAccumulator {
     /// When a complete checkpoint exists we drop the commits/compactions collected so far, keeping
     /// only the latest commit.
     fn select_checkpoint_for_group(&mut self, version: Version) {
+        if self.pending_checkpoint_parts.is_empty() {
+            return;
+        }
         let pending_checkpoint_parts = std::mem::take(&mut self.pending_checkpoint_parts);
         let Some((_, complete_checkpoint)) = group_checkpoint_parts(pending_checkpoint_parts)
             .into_iter()
