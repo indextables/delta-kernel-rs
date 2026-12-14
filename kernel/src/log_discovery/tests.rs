@@ -18,6 +18,7 @@ struct Requests {
     lists: Vec<String>,
     probes: Vec<String>,
     reads: Vec<String>,
+    listing_generation: Option<String>,
 }
 
 struct RecordingStorage {
@@ -39,8 +40,19 @@ impl StorageHandler for RecordingStorage {
         path: &Url,
         end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-        self.requests.lock().unwrap().lists.push(name(path));
-        self.inner.list_from_shallow(path, end)
+        let mut requests = self.requests.lock().unwrap();
+        requests.lists.push(name(path));
+        let generation = requests.listing_generation.clone();
+        drop(requests);
+        Ok(Box::new(self.inner.list_from_shallow(path, end)?.map(move |result| {
+            result.map(|mut file| {
+                if let Some(generation) = &generation {
+                    file.location.set_query(Some(generation));
+                    file.last_modified = 123;
+                }
+                file
+            })
+        })))
     }
 
     fn read_files(
@@ -520,4 +532,120 @@ fn default_probe_maps_not_found_to_none() {
         .probe(&log_root.join("00000000000000000001.json").unwrap())
         .unwrap();
     assert_eq!(missing, None);
+}
+
+// @spec CORE-DKE-KRN-013, CORE-DKE-KRN-015
+#[test]
+fn compact_discovery_keeps_the_full_metadata_fallback() {
+    let table = Table::new();
+    table.commits(0..=3).checkpoint(2);
+    let (engine, requests) = table.engine();
+    requests.lock().unwrap().listing_generation = Some("generation=42".into());
+    let discovery = table.discovery().with_checkpoint_source(CheckpointSource::None)
+        .with_original_commits(0);
+    let full = discovery.run(engine.as_ref()).unwrap();
+    let compact = discovery.run_compact(engine.as_ref()).unwrap();
+    assert_eq!(compact.latest(), full.latest);
+    let selected = compact.into_discovered().unwrap();
+    assert_eq!(selected.files, full.files);
+    assert_eq!(selected.original_commits, full.original_commits);
+    let commit = &selected.files.commits()[0];
+    assert_eq!(commit.location().query(), Some("generation=42"));
+    assert_eq!(commit.size(), Some(13));
+    assert_eq!(commit.last_modified(), Some(123));
+}
+
+// @spec CORE-DKE-KRN-013
+#[test]
+fn compact_discovery_validates_the_original_window_below_the_checkpoint() {
+    let table = Table::new();
+    table.commits([0, 2, 3, 4]).checkpoint(2).checkpoint(3);
+    table.put("00000000000000000003.checkpoint.0000000001.0000000002.parquet", "part");
+    let (engine, _) = table.engine();
+    let discovery = table.discovery().with_checkpoint_source(CheckpointSource::None);
+    let compact = discovery.run_compact(engine.as_ref()).unwrap();
+    assert_eq!(compact.latest(), 4);
+    let selected = compact.into_discovered().unwrap();
+    assert_eq!(selected.files.checkpoint_version(), Some(3));
+    assert_eq!(versions(selected.files.commits()), [4]);
+    let error = discovery.with_original_commits(0).run_compact(engine.as_ref())
+        .err().expect("the original window is missing version 1");
+    assert!(matches!(error.without_backtrace(), KernelError::MissingVersion(1)));
+}
+
+// The implementation increments this counter at the relative location expansion.
+thread_local! {
+    pub(super) static MATERIALIZED_LOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// @spec CORE-DKE-KRN-014
+#[test]
+fn compact_replay_expands_only_the_file_it_reads() {
+    use crate::log_state_replay::LogStateSelection;
+
+    let table = Table::new();
+    table.commits(0..=2).checkpoint(1).put(
+        "00000000000000000002.json",
+        "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n",
+    );
+    let (engine, _) = table.engine();
+    let storage = Arc::new(RelativeStorage(engine.storage_handler()));
+    let engine = DelegatingEngine::new(engine).with_storage_handler(storage);
+    MATERIALIZED_LOCATIONS.set(0);
+    let compact = table.discovery().with_checkpoint_source(CheckpointSource::None)
+        .run_compact(&engine).unwrap();
+    assert_eq!(compact.latest(), 2);
+    assert_eq!(MATERIALIZED_LOCATIONS.get(), 0);
+    let result = compact.replay(&engine, 2, LogStateSelection::ReaderProtocol).unwrap();
+    assert_eq!(result.reader_protocol.unwrap().0, 2);
+    assert_eq!(MATERIALIZED_LOCATIONS.get(), 1);
+}
+
+struct RelativeStorage(Arc<dyn StorageHandler>);
+
+impl StorageHandler for RelativeStorage {
+    fn list_from(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.0.list_from(path, end)
+    }
+
+    fn visit_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+        visit: &mut dyn FnMut(crate::ShallowFile<'_>) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        for file in self.0.list_from_shallow(path, end)? {
+            let file = file?;
+            visit(crate::ShallowFile::Relative {
+                name: &name(&file.location),
+                size: file.size,
+                last_modified: file.last_modified,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn read_files(&self, files: Vec<FileSlice>) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+        self.0.read_files(files)
+    }
+
+    fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+        self.0.copy_atomic(src, dest)
+    }
+
+    fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
+        self.0.put(path, data, overwrite)
+    }
+
+    fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+        self.0.head(path)
+    }
+
+    fn delete(&self, path: &Url) -> KernelResult<()> {
+        self.0.delete(path)
+    }
 }

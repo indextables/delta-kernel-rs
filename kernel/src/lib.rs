@@ -588,6 +588,21 @@ pub(crate) fn create_row(
         .create_many(schema, vec![vec![value]])
 }
 
+/// An entry in a shallow listing.
+pub enum ShallowFile<'a> {
+    /// Metadata already carrying the exact object URL.
+    Full(&'a FileMeta),
+    /// A file identified by one encoded URL path segment relative to the listing directory.
+    Relative {
+        /// The encoded segment, without its parent directory.
+        name: &'a str,
+        /// Length of the file in bytes.
+        size: FileSize,
+        /// Last modification in milliseconds since the Unix epoch.
+        last_modified: i64,
+    },
+}
+
 /// Provides file system related functionalities to Delta Kernel.
 ///
 /// Delta Kernel uses this handler whenever it needs to access the underlying
@@ -761,6 +776,18 @@ pub trait StorageHandler: AsAny {
                 Err(_) => true,
             }
         })))
+    }
+
+    /// Visits a shallow listing in order, preserving the original metadata by default.
+    fn visit_shallow(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+        visit: &mut dyn FnMut(ShallowFile<'_>) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        self.list_from_shallow(path, end)?.try_for_each(|file| {
+            visit(ShallowFile::Full(&file?))
+        })
     }
 
     /// Checks a reference that table content makes to another object, before kernel opens it or

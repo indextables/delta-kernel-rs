@@ -158,6 +158,41 @@ pub struct LogDiscovery {
     end: Option<Version>,
 }
 
+/// Log discovery before materializing selected file locations.
+pub struct CompactDiscoveredLog;
+
+impl CompactDiscoveredLog {
+    /// The latest version described by the listing.
+    pub fn latest(&self) -> Version {
+        todo!("compact listing implementation phase")
+    }
+
+    /// Count and total encoded location bytes of all selected files.
+    pub fn materialized_input(&self) -> (usize, usize) {
+        todo!("compact listing implementation phase")
+    }
+
+    /// The longest encoded location in the replay inputs.
+    pub fn replay_location_len(&self) -> usize {
+        todo!("compact listing implementation phase")
+    }
+
+    /// Materializes the selected discovery result and original commit window.
+    pub fn into_discovered(self) -> KernelResult<DiscoveredLog> {
+        todo!("compact listing implementation phase")
+    }
+
+    /// Replays selected state, materializing the next file only when replay needs it.
+    pub fn replay(
+        &self,
+        _engine: &dyn Engine,
+        _upto: Version,
+        _selection: crate::log_state_replay::LogStateSelection,
+    ) -> KernelResult<crate::log_state_replay::SelectedLogState> {
+        todo!("compact listing implementation phase")
+    }
+}
+
 impl LogDiscovery {
     /// Creates a discovery for the table at `root` with the default sources.
     pub fn new(root: TableRoot) -> Self {
@@ -230,6 +265,11 @@ impl LogDiscovery {
                 sizes,
             } => self.run_known(engine, &log_root, *from, *through, sizes),
         }
+    }
+
+    /// Discovers a log by listing, deferring the selected files' full locations.
+    pub fn run_compact(&self, _engine: &dyn Engine) -> KernelResult<CompactDiscoveredLog> {
+        todo!("compact listing implementation phase")
     }
 
     // === Listing ===
