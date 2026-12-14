@@ -13,7 +13,6 @@ use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::log_file::{LogFile, LogFileKind, LogFileSet};
 use crate::schema::{
     ArrayType, ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType,
-    ToSchema as _,
 };
 use crate::{Engine, EngineData, KernelError, KernelResult, KernelResultIterator, Version};
 

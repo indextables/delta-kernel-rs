@@ -542,6 +542,55 @@ impl LogDiscovery {
     }
 }
 
+/// A parsed checkpoint hint whose file names have not been materialized.
+pub struct CheckpointNames {
+    log_root: Url,
+    hint: LastCheckpointHint,
+}
+
+impl CheckpointNames {
+    /// Reads one hint and selects it if it is at or below the requested version.
+    pub fn read(
+        root: &TableRoot,
+        engine: &dyn Engine,
+        through: Version,
+    ) -> KernelResult<Option<Self>> {
+        let log_root = root.log_root()?;
+        Ok(read_hint(engine, &log_root)?
+            .filter(|hint| hint.version <= through)
+            .map(|hint| Self { log_root, hint }))
+    }
+
+    /// The hint's checkpoint version.
+    pub fn version(&self) -> Version {
+        self.hint.version
+    }
+
+    /// The number of file names the hint describes.
+    pub fn count(&self) -> usize {
+        if self.hint.v2_checkpoint.is_some() {
+            1
+        } else {
+            self.hint.parts.unwrap_or(1).max(1)
+        }
+    }
+
+    /// Upper bound on the serialized length of each file location.
+    pub fn location_len(&self) -> usize {
+        let name_len = self
+            .hint
+            .v2_checkpoint
+            .as_ref()
+            .map_or(20 + 12 + 42 + 8, |v2| v2.path.len().saturating_mul(3));
+        self.log_root.as_str().len().saturating_add(name_len)
+    }
+
+    /// Materializes the parts without probing their objects.
+    pub fn into_parts(self, engine: &dyn Engine) -> KernelResult<Vec<LogFile>> {
+        hinted_parts(engine, &self.log_root, &self.hint)
+    }
+}
+
 /// Reads `_last_checkpoint`, returning `None` when it is missing or unusable.
 fn read_hint(engine: &dyn Engine, log_root: &Url) -> KernelResult<Option<LastCheckpointHint>> {
     let context = SnapshotLoadMetricContext {
