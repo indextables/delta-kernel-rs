@@ -534,7 +534,7 @@ fn default_probe_maps_not_found_to_none() {
     assert_eq!(missing, None);
 }
 
-// @spec CORE-DKE-KRN-013, CORE-DKE-KRN-015
+// @spec CORE-DKE-KRN-013, CORE-DKE-KRN-015, CORE-DKE-MEM-010
 #[test]
 fn compact_discovery_keeps_the_full_metadata_fallback() {
     let table = Table::new();
@@ -546,6 +546,12 @@ fn compact_discovery_keeps_the_full_metadata_fallback() {
     let full = discovery.run(engine.as_ref()).unwrap();
     let compact = discovery.run_compact(engine.as_ref()).unwrap();
     assert_eq!(compact.latest(), full.latest);
+    let replay_files = full.files.checkpoint_parts().iter().chain(full.files.commits());
+    let longest = replay_files.clone().map(|file| file.location().as_str().len()).max().unwrap();
+    assert_eq!(compact.replay_location_len(), longest);
+    let (count, bytes) = replay_files.chain(&full.original_commits)
+        .fold((0, 0), |(count, bytes), file| (count + 1, bytes + file.location().as_str().len()));
+    assert_eq!(compact.materialized_input(), (count, bytes));
     let selected = compact.into_discovered().unwrap();
     assert_eq!(selected.files, full.files);
     assert_eq!(selected.original_commits, full.original_commits);
