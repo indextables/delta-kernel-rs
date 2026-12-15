@@ -119,6 +119,10 @@ pub struct LogFileRead {
     pub batches: Box<dyn KernelResultIterator<LogFileActions>>,
 }
 
+/// JSON field metadata key for an empty struct projection that reports whether a
+/// top-level member is non-null, without decoding its shape or contents.
+pub const JSON_ACTION_PRESENCE: &str = "ixt.json.actionPresence";
+
 /// Action presence and version facts discovered without projecting file-action fields.
 pub struct CommitDiscoveryFacts {
     /// The commit holds a non-null `add` action.
@@ -300,7 +304,7 @@ impl LogFileActionReader {
     }
 
     /// Discovers the kinds of file actions and the version facts in a commit. The Add and Remove
-    /// columns have no projected fields. Call [`Self::read`] to validate their contents.
+    /// columns request shape-independent presence. Call [`Self::read`] to validate them.
     ///
     /// # Errors
     ///
@@ -317,8 +321,10 @@ impl LogFileActionReader {
         );
         static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
             Arc::new(StructType::new_unchecked([
-                StructField::nullable(ADD_NAME, StructType::new_unchecked([])),
-                StructField::nullable(REMOVE_NAME, StructType::new_unchecked([])),
+                StructField::nullable(ADD_NAME, StructType::new_unchecked([]))
+                    .with_metadata([(JSON_ACTION_PRESENCE, true)]),
+                StructField::nullable(REMOVE_NAME, StructType::new_unchecked([]))
+                    .with_metadata([(JSON_ACTION_PRESENCE, true)]),
                 StructField::nullable(PROTOCOL_NAME, Protocol::to_schema()),
                 StructField::nullable(METADATA_NAME, Metadata::to_schema()),
             ]))
@@ -898,8 +904,8 @@ struct VersionFactsVisitor<'d> {
 
 impl VersionFactsVisitor<'_> {
     /// Takes the batch's `protocol` and `metaData`. The Delta protocol allows at most one of each
-    /// per version, so two different actions of one kind in the batch fail naming the kind and
-    /// the version; two identical ones are one action.
+    /// per version, so two different actions of one kind fail naming the kind and the version;
+    /// two identical ones are one action, including across batches.
     fn visit_protocol_metadata(&mut self, batch: &dyn EngineData) -> KernelResult<()> {
         let version = self.facts.version;
         let mut protocol = DistinctAction {
@@ -907,7 +913,7 @@ impl VersionFactsVisitor<'_> {
             version,
             leaves: &crate::actions::visitors::PROTOCOL_LEAVES,
             visit_at: crate::actions::visitors::visit_raw_protocol_at,
-            action: None,
+            action: self.facts.protocol.take(),
         };
         protocol.visit_rows_of(batch)?;
         let mut metadata = DistinctAction {
@@ -915,7 +921,7 @@ impl VersionFactsVisitor<'_> {
             version,
             leaves: &crate::actions::visitors::METADATA_LEAVES,
             visit_at: crate::actions::visitors::visit_metadata_at,
-            action: None,
+            action: self.facts.metadata.take(),
         };
         metadata.visit_rows_of(batch)?;
         self.facts.protocol = protocol.action;
