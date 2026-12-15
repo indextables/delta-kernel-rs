@@ -454,7 +454,7 @@ impl LogDiscovery {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::MissingVersion`] if the commits found are not contiguous,
+    /// Returns [`KernelError::MissingVersion`] for the first gap in the selected commit range,
     /// [`KernelError::InvalidCheckpoint`] if the hinted checkpoint is missing under
     /// [`MissingHintedCheckpoint::Fail`], [`KernelError::EmptyLog`] if nothing describes the
     /// table, and the engine's errors.
@@ -486,7 +486,7 @@ impl LogDiscovery {
     ///
     /// This entry point requires [`CheckpointSource::None`] and [`CommitDiscovery::List`].
     /// It preserves the configured end bound and original-commit window.
-    // @spec CORE-DKE-KRN-013
+    // @spec CORE-DKE-KRN-013, CORE-SRD-DLT-006
     pub fn run_compact(&self, engine: &dyn Engine) -> KernelResult<CompactDiscoveredLog> {
         require!(
             matches!(self.checkpoint, CheckpointSource::None)
@@ -535,16 +535,16 @@ impl LogDiscovery {
         let mut commits = segment.ascending_commit_files;
         commits.retain(|path| matches!(path.file_type, LogPathFileType::Commit));
         let checkpoint = checkpoint_parts.first().map(|path| path.version);
+        require!(
+            checkpoint.is_some() || commits.first().is_none_or(|path| path.version == 0),
+            KernelError::MissingVersion(0)
+        );
         validate_commit_versions(checkpoint, commits.iter().map(|path| path.version), || {
             commits
                 .first()
                 .map(|path| path.location.display_name(&path.filename))
                 .unwrap_or_default()
         })?;
-        require!(
-            checkpoint.is_some() || commits.first().is_none_or(|path| path.version == 0),
-            KernelError::MissingVersion(0)
-        );
         let latest = commits
             .last()
             .map(|path| path.version)
@@ -568,6 +568,7 @@ impl LogDiscovery {
 
     // === Listing ===
 
+    // @spec CORE-SRD-DLT-006
     fn run_listing(&self, engine: &dyn Engine, log_root: &Url) -> KernelResult<DiscoveredLog> {
         let storage = engine.storage_handler();
         let (start, known_parts, hint) = match &self.checkpoint {
@@ -637,12 +638,11 @@ impl LogDiscovery {
             .filter(|c| c.file_type == LogPathFileType::Commit)
             .map(to_log_file)
             .collect();
-        let files = LogFileSet::try_new(checkpoint_parts, commits)?;
         require!(
-            files.checkpoint_version().is_some()
-                || files.commits().first().is_none_or(|c| c.version() == 0),
+            !checkpoint_parts.is_empty() || commits.first().is_none_or(|c| c.version() == 0),
             KernelError::MissingVersion(0)
         );
+        let files = LogFileSet::try_new(checkpoint_parts, commits)?;
         let latest = files.version().ok_or(KernelError::EmptyLog)?;
         original_commits.retain(|commit| commit.version() <= latest);
         validate_window(&original_commits, self.original_from, latest)?;

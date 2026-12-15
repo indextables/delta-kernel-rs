@@ -261,6 +261,38 @@ fn listing_with_a_known_checkpoint_lists_only_after_it() {
     assert_eq!(requests.lock().unwrap().lists, [format!("{:020}", 3)]);
 }
 
+// @spec CORE-SRD-DLT-006, CORE-SRD-DLT-1125
+#[rstest]
+#[case::full(false)]
+#[case::compact(true)]
+fn listing_reports_missing_zero_before_later_gaps(#[case] compact: bool) {
+    let table = Table::new();
+    table.commits([1, 3]);
+    let (engine, requests) = table.engine();
+    let discovery = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(CommitDiscovery::List);
+
+    let result = if compact {
+        discovery.run_compact(engine.as_ref()).map(|_| ())
+    } else {
+        discovery.run(engine.as_ref()).map(|_| ())
+    };
+
+    assert!(
+        matches!(result, Err(KernelError::MissingVersion(0))),
+        "{result:?}"
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        Requests {
+            lists: vec![format!("{:020}", 0)],
+            ..Requests::default()
+        }
+    );
+}
+
 #[test]
 fn listing_fails_on_a_gap_in_the_commits() {
     let table = Table::new();
