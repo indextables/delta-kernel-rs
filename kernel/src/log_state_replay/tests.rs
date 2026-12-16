@@ -11,7 +11,7 @@ use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path as ObjectPath;
 use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
 use crate::schema::SchemaRef;
-use crate::table_features::TableFeature;
+use crate::table_features::TableFeatureName;
 use crate::unit_test_utils::resolve_test_table_path;
 use crate::{FileMeta, JsonHandler, TableRoot};
 
@@ -151,8 +151,10 @@ fn replay_reads_newest_first_and_stops_when_answered(
         let (version, protocol) = state.reader_protocol.unwrap();
         assert_eq!(version, 2);
         assert_eq!(
-            protocol.reader_features(),
-            Some([TableFeature::DeletionVectors].as_slice())
+            protocol
+                .reader_feature_names()
+                .map(|names| names.collect::<Vec<_>>()),
+            Some(vec![TableFeatureName::DELETION_VECTORS])
         );
     } else {
         assert_eq!(state.reader_protocol, None);

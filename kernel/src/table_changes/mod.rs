@@ -2,7 +2,7 @@
 //!
 //! [`TableChanges::try_new`] reads change data recorded by writers and produces data through a
 //! [`TableChangesScanBuilder`]. When the `internal-api` feature is enabled,
-//! [`TableChanges::try_new_row_tracking_cdf_listing`] instead lists the files and row-tracking
+//! `TableChanges::try_new_row_tracking_cdf_listing` instead lists the files and row-tracking
 //! metadata that a connector needs to reconstruct changes while reading the data files itself.
 //!
 //! # Example
@@ -202,7 +202,7 @@ static CDF_FIELDS: LazyLock<[StructField; 3]> = LazyLock::new(|| {
 ///   more delta table features.
 /// - [`TableChanges::try_new`] requires Change Data Feed to remain enabled and requires exact
 ///   schema equality.
-/// - [`TableChanges::try_new_row_tracking_cdf_listing`] requires row tracking to remain enabled. It
+/// - `TableChanges::try_new_row_tracking_cdf_listing` requires row tracking to remain enabled. It
 ///   allows additive nullable columns and relaxed nullability, but rejects datatype changes.
 ///
 /// Construction validates the range boundaries. Intermediate metadata and protocol updates are
