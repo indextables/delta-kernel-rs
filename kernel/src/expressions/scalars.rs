@@ -229,7 +229,7 @@ impl ArrayData {
 }
 
 /// Builds [`ArrayData`] from a Rust `Vec` whose element type implements both `Into<Scalar>` and
-/// [`ToSchema`](delta_kernel::schema::ToSchema).
+/// `ToSchema`.
 impl<T: IntoScalar> From<Vec<T>> for ArrayData {
     fn from(vec: Vec<T>) -> Self {
         Self::from_elements::<T>(vec, false)
@@ -320,7 +320,7 @@ impl MapData {
 }
 
 /// Builds [`MapData`] from a Rust [`HashMap`] whose key/value types implement both `Into<Scalar>`
-/// and [`ToSchema`](delta_kernel::schema::ToSchema).
+/// and `ToSchema`.
 impl<K: IntoScalar, V: IntoScalar> From<HashMap<K, V>> for MapData {
     fn from(map: HashMap<K, V>) -> Self {
         Self::from_pairs::<K, V>(map, false)
