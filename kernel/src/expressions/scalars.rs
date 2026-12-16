@@ -1143,9 +1143,7 @@ impl PrimitiveType {
                     _ => raw.split_once(' '),
                 };
                 require!(
-                    separated.is_some_and(|(date, time)| {
-                        !date.is_empty() && time.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                    }),
+                    separated.is_some_and(|(date, time)| partition_timestamp_parts(date, time)),
                     self.parse_error(raw)
                 );
                 self.parse_scalar(raw)
@@ -1237,6 +1235,36 @@ impl PrimitiveType {
             .map(Scalar::Decimal)
             .map_err(|_| parse_error())
     }
+}
+
+/// Checks the date and clock boundaries before Chrono validates and converts the timestamp.
+fn partition_timestamp_parts(date: &str, time: &str) -> bool {
+    let mut parts = date.rsplitn(3, '-');
+    let date_field = |field: &str| {
+        (1..=2).contains(&field.len()) && field.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let (Some(day), Some(month), Some(year)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let year = year.strip_prefix(['+', '-']).unwrap_or(year);
+    if year.is_empty()
+        || !year.bytes().all(|byte| byte.is_ascii_digit())
+        || !date_field(month)
+        || !date_field(day)
+    {
+        return false;
+    }
+
+    let Some(clock) = time.as_bytes().get(..8) else {
+        return false;
+    };
+    clock[2] == b':'
+        && clock[5] == b':'
+        && clock[..2]
+            .iter()
+            .chain(&clock[3..5])
+            .chain(&clock[6..])
+            .all(u8::is_ascii_digit)
 }
 
 /// Returns the unscaled integer when the numeric partition text is exact at the target scale.
