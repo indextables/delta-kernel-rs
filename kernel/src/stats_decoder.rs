@@ -281,6 +281,28 @@ mod tests {
     use url::Url;
 
     use super::*;
+
+    // @spec CORE-DKE-KRN-022, CORE-TAIL-CNT-002
+    #[test]
+    fn selective_row_count_checks_the_whole_object() {
+        for (stats, expected) in [
+            (r#"{"minValues":{"numRecords":99},"numRecords":0}"#, Some(0)),
+            (r#"{"numRecords":18446744073709551615}"#, Some(u64::MAX)),
+            (r#"{"numRecords":1,"num\u0052ecords":2}"#, Some(2)),
+            (r#"{"numRecords":1,"numRecords":false}"#, None),
+            (r#"{"numRecords":1,"ignored":[1,]}"#, None),
+            (r#"{"numRecords":1} {}"#, None),
+            (r#"[{"numRecords":1}]"#, None),
+            (r#"{"maxValues":{"numRecords":99}}"#, None),
+            (r#"{"numRecords":-1}"#, None),
+            (r#"{"numRecords":1.0}"#, None),
+            (r#"{"numRecords":"1"}"#, None),
+            (r#"{"numRecords":null}"#, None),
+            (r#"{"numRecords":18446744073709551616}"#, None),
+        ] {
+            assert_eq!(StatsDecoder::decode_num_records(stats), expected, "{stats}");
+        }
+    }
     use crate::actions::{Metadata, Protocol};
     use crate::schema::{MetadataValue, StructField, StructType};
 

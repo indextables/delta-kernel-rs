@@ -1604,6 +1604,29 @@ mod tests {
         Ok(())
     }
 
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001
+    #[test]
+    fn decimal_partition_text_is_rescaled_exactly() -> KernelResult<()> {
+        let decimal = PrimitiveType::decimal(10, 2)?;
+        for (raw, unscaled) in [("1", 100), ("+1.2300", 123), ("-.05", -5), ("125e-2", 125)] {
+            assert_eq!(
+                decimal.parse_partition_value(raw)?,
+                Scalar::decimal(unscaled, 10, 2)?
+            );
+        }
+        for raw in ["1.001", "100000000", ".", "0.-0", "1e-9223372036854775808"] {
+            assert!(
+                matches!(
+                    decimal.parse_partition_value(raw),
+                    Err(KernelError::ParseError(..))
+                ),
+                "{raw}"
+            );
+        }
+        assert!(decimal.parse_partition_value("")?.is_null());
+        Ok(())
+    }
+
     fn expect_fail_parse(raw: &str, prec: u8, scale: u8) {
         let s = PrimitiveType::decimal(prec, scale).unwrap();
         match s.parse_scalar(raw) {
