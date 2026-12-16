@@ -48,7 +48,23 @@ pub struct FileAction {
     pub clustering_provider: Option<String>,
 }
 
+pub(super) fn reconciliation_path<'a>(path: &'a str, location: &'a Url) -> &'a str {
+    let has_scheme = path
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(location.scheme()));
+    if path.starts_with('/') || has_scheme {
+        location.as_str()
+    } else {
+        path
+    }
+}
+
 impl FileAction {
+    /// The grouping path for [`FileActionReconciler::for_snapshot`].
+    pub fn reconciliation_path(&self) -> &str {
+        reconciliation_path(&self.path, &self.location)
+    }
+
     /// The deletion vector's unique id, or `None` without a deletion vector.
     pub fn dv_unique_id(&self) -> Option<String> {
         self.deletion_vector
@@ -114,6 +130,8 @@ pub struct PathChange {
 pub struct FileActionReconciler {
     path: String,
     actions: Vec<FileAction>,
+    snapshot_paths: bool,
+    dv_normalization_root: Option<Url>,
 }
 
 impl FileActionReconciler {
@@ -122,6 +140,23 @@ impl FileActionReconciler {
         Self {
             path: path.to_string(),
             actions: Vec::new(),
+            snapshot_paths: false,
+            dv_normalization_root: None,
+        }
+    }
+
+    /// Creates a reconciler for a [`FileAction::reconciliation_path`]. Relative paths remain
+    /// relative, while absolute paths use their engine-checked location. To match a Spark reader
+    /// that qualifies bare absolute paths through Hadoop's default filesystem, resolve those
+    /// paths against the same filesystem.
+    ///
+    /// Pass a table root ending in `/` for tables using normalized deletion vector object
+    /// identity, such as adaptive metadata tables. Pass `None` for classic descriptor identity.
+    pub fn for_snapshot(path: &str, dv_normalization_root: Option<Url>) -> Self {
+        Self {
+            snapshot_paths: true,
+            dv_normalization_root,
+            ..Self::new(path)
         }
     }
 
@@ -136,8 +171,13 @@ impl FileActionReconciler {
 
     /// Adds one owned action of this path. See [`Self::push`].
     pub fn push_owned(&mut self, action: FileAction) -> KernelResult<()> {
+        let path = if self.snapshot_paths {
+            action.reconciliation_path()
+        } else {
+            &action.path
+        };
         require!(
-            action.path == self.path,
+            path == self.path,
             KernelError::generic(format!(
                 "file action for {} pushed to the reconciler of {}",
                 action.path, self.path
@@ -148,6 +188,7 @@ impl FileActionReconciler {
     }
 
     /// The path's live `add`, if the newest action of some logical file of the path is an add.
+    /// A reconciler created with [`Self::for_snapshot`] clears the returned add's `dataChange`.
     ///
     /// # Errors
     ///
@@ -155,15 +196,19 @@ impl FileActionReconciler {
     /// logical file of the path is live.
     pub fn live(self) -> KernelResult<Option<FileAction>> {
         let path = self.path.clone();
+        let snapshot_paths = self.snapshot_paths;
         let winners = self.reconcile()?.winners;
         let mut live = winners
             .into_values()
             .filter(|action| action.kind == FileActionKind::Add);
-        let first = live.next();
+        let mut first = live.next();
         require!(
             live.next().is_none(),
             KernelError::generic(format!("{path} has more than one live logical file"))
         );
+        if snapshot_paths && let Some(add) = &mut first {
+            add.data_change = false;
+        }
         Ok(first)
     }
 
@@ -222,7 +267,17 @@ impl FileActionReconciler {
             .sort_by_key(|action| (action.version, action.kind == FileActionKind::Add));
         let mut winners: HashMap<Option<String>, FileAction> = HashMap::new();
         for action in &self.actions {
-            let key = action.dv_unique_id();
+            let key = match (&self.dv_normalization_root, &action.deletion_vector) {
+                (Some(root), Some(dv)) => {
+                    Some(DeletionVectorDescriptor::normalized_unique_id_from_parts(
+                        dv.storage_type,
+                        &dv.path_or_inline_dv,
+                        dv.offset,
+                        root,
+                    )?)
+                }
+                _ => action.dv_unique_id(),
+            };
             if let Some(previous) = winners.get(&key)
                 && previous.version == action.version
                 && previous.kind != action.kind
@@ -374,6 +429,124 @@ mod tests {
             stats: None,
             clustering_provider: None,
         }
+    }
+
+    #[test]
+    fn canonical_absolute_paths_reconcile_and_snapshot_adds_clear_data_change() {
+        let location = Url::parse("file:/warehouse/part.parquet").unwrap();
+        let mut add = action(FileActionKind::Add, 0, None);
+        add.path = "/warehouse/part.parquet".into();
+        add.location = location.clone();
+        let mut remove = action(FileActionKind::Remove, 1, None);
+        remove.path = "file:/warehouse/part.parquet".into();
+        remove.location = location;
+
+        assert_eq!(add.reconciliation_path(), remove.reconciliation_path());
+        let mut reducer = FileActionReconciler::for_snapshot(add.reconciliation_path(), None);
+        reducer.push_owned(add.clone()).unwrap();
+        assert!(!reducer.clone().live().unwrap().unwrap().data_change);
+        assert!(
+            reducer
+                .clone()
+                .change()
+                .unwrap()
+                .winning_add
+                .unwrap()
+                .data_change
+        );
+        let mut legacy = FileActionReconciler::new(&add.path);
+        legacy.push_owned(add).unwrap();
+        assert!(legacy.live().unwrap().unwrap().data_change);
+        let conflicting = FileAction {
+            version: 0,
+            ..remove.clone()
+        };
+        let mut conflict_reducer = reducer.clone();
+        conflict_reducer.push_owned(conflicting).unwrap();
+        assert!(
+            conflict_reducer
+                .live()
+                .unwrap_err()
+                .to_string()
+                .contains("both added and removed")
+        );
+        reducer.push_owned(remove).unwrap();
+        assert!(reducer.live().unwrap().is_none());
+    }
+
+    #[test]
+    fn relative_and_absolute_paths_stay_distinct_with_the_same_location() {
+        fn borrowed(action: &FileAction) -> FileActionRef<'_> {
+            FileActionRef {
+                kind: action.kind,
+                version: action.version,
+                path: &action.path,
+                location: &action.location,
+                deletion_vector: None,
+                size: action.size,
+                modification_time: action.modification_time,
+                data_change: action.data_change,
+                partition_values: None,
+                stats: None,
+                clustering_provider: None,
+            }
+        }
+
+        let add = action(FileActionKind::Add, 0, None);
+        let mut remove = action(FileActionKind::Remove, 1, None);
+        remove.path = add.location.as_str().into();
+        let borrowed_add = borrowed(&add);
+        let borrowed_remove = borrowed(&remove);
+        assert_eq!(
+            borrowed_add.reconciliation_path(),
+            add.reconciliation_path()
+        );
+        assert_eq!(
+            borrowed_remove.reconciliation_path(),
+            remove.reconciliation_path()
+        );
+        assert_ne!(
+            borrowed_add.reconciliation_path(),
+            borrowed_remove.reconciliation_path()
+        );
+
+        let mut reducer = FileActionReconciler::for_snapshot(add.reconciliation_path(), None);
+        reducer.push(borrowed_add).unwrap();
+        assert!(reducer.push(borrowed_remove).is_err());
+        assert!(reducer.push_owned(remove).is_err());
+        assert!(reducer.live().unwrap().is_some());
+    }
+
+    #[test]
+    fn normalized_dv_keys_reconcile_relative_and_absolute_descriptors() {
+        let root = Url::parse("file:/warehouse/table/").unwrap();
+        let mut add = action(FileActionKind::Add, 0, None);
+        add.deletion_vector = Some(DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::PersistedRelative,
+            path_or_inline_dv: "00000000000000000000".into(),
+            offset: Some(1),
+            size_in_bytes: 34,
+            cardinality: 1,
+        });
+        let mut remove = action(FileActionKind::Remove, 1, None);
+        remove.deletion_vector = Some(DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::PersistedAbsolute,
+            path_or_inline_dv:
+                "file:/warehouse/table/deletion_vector_00000000-0000-0000-0000-000000000000.bin"
+                    .into(),
+            ..add.deletion_vector.clone().unwrap()
+        });
+
+        let mut reducer = FileActionReconciler::for_snapshot(add.reconciliation_path(), Some(root));
+        reducer.push_owned(add.clone()).unwrap();
+        let mut different_offset = remove.clone();
+        different_offset.deletion_vector.as_mut().unwrap().offset = Some(43);
+        let mut distinct = reducer.clone();
+        distinct.push_owned(different_offset).unwrap();
+        assert!(distinct.live().unwrap().is_some());
+        reducer.push_owned(remove.clone()).unwrap();
+        assert!(reducer.live().unwrap().is_none());
+        assert!(reconciler([add, remove]).live().unwrap().is_some());
     }
 
     fn keyed(mut action: FileAction, keys: &[(&str, Option<&str>)]) -> FileAction {

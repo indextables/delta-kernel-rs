@@ -182,6 +182,11 @@ pub struct FileActionRef<'a> {
 }
 
 impl FileActionRef<'_> {
+    /// The grouping path for [`FileActionReconciler::for_snapshot`].
+    pub fn reconciliation_path(&self) -> &str {
+        reconcile::reconciliation_path(self.path, self.location)
+    }
+
     /// The deletion vector's unique id, as kernel identifies a logical file by
     /// `(path, deletionVector.uniqueId)`, or `None` without a deletion vector.
     pub fn dv_unique_id(&self) -> Option<String> {
