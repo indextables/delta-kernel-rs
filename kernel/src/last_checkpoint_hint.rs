@@ -441,6 +441,7 @@ impl LastCheckpointHint {
     /// event per call when metrics reporting is enabled. Empty or invalid hints report
     /// [`LastCheckpointReadOutcome::Invalid`], while a file-not-found error reports
     /// [`LastCheckpointReadOutcome::NotFound`].
+    // @spec CORE-DKE-STO-013, CORE-TAIL-PLN-014, CORE-SRD-DLT-3602
     #[instrument(
         name = LAST_CHECKPOINT_READ_SPAN,
         skip_all,
@@ -464,15 +465,25 @@ impl LastCheckpointHint {
                 let result = Self::from_bytes_with_oversized_fields_dropped(&data)
                     .inspect_err(|e| warn!("invalid _last_checkpoint JSON: {e}"))
                     .ok()
-                    // Kernel cannot tell which checkpoint a hint describes if its `checkpointType`
-                    // is unrecognized or its AMT fields are inconsistent. Such a hint is dropped so
-                    // the reader falls back to log replay.
-                    .filter(|_hint| {
+                    .filter(|hint| {
+                        // Unrecognized or inconsistent AMT fields also require log replay.
                         #[cfg(feature = "adaptive-metadata-in-dev")]
-                        if let Some(problem) = _hint.amt_fields_problem() {
+                        if let Some(problem) = hint.amt_fields_problem() {
                             warn!(
-                                version = _hint.version,
+                                version = hint.version,
                                 "_last_checkpoint {problem}; dropping"
+                            );
+                            return false;
+                        }
+                        if hint.parts == Some(0) {
+                            // AMT uses `parts` to count leaves, which can be zero.
+                            #[cfg(feature = "adaptive-metadata-in-dev")]
+                            if hint.amt_manifest_commit_version().is_some() {
+                                return true;
+                            }
+                            warn!(
+                                version = hint.version,
+                                "_last_checkpoint has zero parts; dropping"
                             );
                             return false;
                         }
@@ -619,6 +630,12 @@ mod tests {
     #[case::empty_file(ReadBehavior::Data(b""), LastCheckpointReadOutcome::Invalid, false)]
     #[case::malformed(
         ReadBehavior::Data(b"invalid"),
+        LastCheckpointReadOutcome::Invalid,
+        false
+    )]
+    // @spec CORE-DKE-STO-013, CORE-TAIL-PLN-014
+    #[case::zero_parts(
+        ReadBehavior::Data(br#"{"version": 5, "size": 10, "parts": 0}"#),
         LastCheckpointReadOutcome::Invalid,
         false
     )]
