@@ -951,6 +951,29 @@ async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
     assert!(segment.last_checkpoint_metadata.is_none());
 }
 
+#[tokio::test]
+async fn latest_snapshot_discovers_log_behind_zero_part_hint() -> Result<()> {
+    let hint = LastCheckpointHint {
+        version: 5,
+        size: 10,
+        parts: Some(0),
+        ..Default::default()
+    };
+    let (storage, log_root) =
+        build_log_with_paths_and_checkpoint(&[delta_path_for_version(0, "json")], Some(&hint))
+            .await;
+
+    let segment = LogSegment::for_snapshot(
+        storage.as_ref(),
+        log_root,
+        vec![],
+        None,
+        SnapshotLoadMetricContext::for_test(),
+    )?;
+    assert_eq!(segment.end_version, 0);
+    Ok(())
+}
+
 /// v5 holds three complete checkpoints (classic, 2-part, 3-part), so the 3-part one always wins.
 /// The hint's `parts` decides only whether the hint describes that winner.
 #[rstest]

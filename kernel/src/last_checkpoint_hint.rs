@@ -616,6 +616,20 @@ mod tests {
         LastCheckpointReadOutcome::Success,
         false
     )]
+    #[case::zero_parts(
+        ReadBehavior::Data(br#"{"version": 5, "size": 10, "parts": 0}"#),
+        LastCheckpointReadOutcome::Invalid,
+        false
+    )]
+    #[case::v2_checkpoint_array(
+        ReadBehavior::Data(
+            br#"{"version": 5, "size": 10, "v2Checkpoint": [
+                "00000000000000000005.checkpoint.00000000-0000-4000-8000-000000000001.json",
+                123, 1, null, null]}"#
+        ),
+        LastCheckpointReadOutcome::Invalid,
+        false
+    )]
     #[case::empty_file(ReadBehavior::Data(b""), LastCheckpointReadOutcome::Invalid, false)]
     #[case::malformed(
         ReadBehavior::Data(b"invalid"),
@@ -901,6 +915,11 @@ mod tests {
     #[case::unknown_checkpoint_type(
         r#"{"version": 5, "size": 10, "checkpointType": "SomethingNewer"}"#,
         false
+    )]
+    #[case::amt_with_zero_leaves(
+        r#"{"version": 6, "size": -1, "parts": 0, "checkpointType": "AdaptiveMetadataTree",
+            "amtCheckpoint": {"manifestCommitVersion": 6, "leaves": []}}"#,
+        true
     )]
     fn try_read_drops_unrecognized_or_inconsistent_checkpoint_type(
         #[case] json: &str,
