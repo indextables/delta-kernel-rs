@@ -9,8 +9,8 @@
 //!   connector already knows (no request).
 //!
 //! Discovery reads no file contents beyond `_last_checkpoint`, and it validates only the shape of
-//! what it finds: one complete checkpoint and contiguous commits after it. Building a snapshot
-//! from the result, or reading the files, is a separate step.
+//! what it finds: one complete checkpoint and contiguous commits after it. This selects standalone
+//! checkpoint files. Use snapshot loading to discover checkpoints embedded in commit contents.
 
 use std::collections::BTreeMap;
 
@@ -63,6 +63,8 @@ pub enum CommitDiscovery {
     /// List the log directory (without descending into its subdirectories).
     List,
     /// Probe each commit after `after` by name, in version order, until `stop` ends the probe.
+    /// The first absent name ends the contiguous range even if later commits exist. Use listing
+    /// when the result must detect a gap followed by a later commit.
     ProbeByName {
         /// The last version known to exist; probing starts at the version after it.
         after: Version,
@@ -118,7 +120,8 @@ pub struct DiscoveredLog {
     /// The original commits of the window set by [`LogDiscovery::with_original_commits`], in
     /// ascending order, including any a newer checkpoint covers. Empty without a window.
     pub original_commits: Vec<LogFile>,
-    /// The version the files describe.
+    /// The version described by discovery. For a by-name probe this is its reported frontier,
+    /// which can precede later commits after a gap.
     pub latest: Version,
     /// The commits a by-name probe found, in the order probed.
     pub probed: Vec<ProbedCommit>,
@@ -158,6 +161,7 @@ pub struct LogDiscovery {
     commits: CommitDiscovery,
     original_from: Option<Version>,
     end: Option<Version>,
+    require_end: bool,
 }
 
 impl LogDiscovery {
@@ -171,6 +175,7 @@ impl LogDiscovery {
             commits: CommitDiscovery::List,
             original_from: None,
             end: None,
+            require_end: false,
         }
     }
 
@@ -196,9 +201,23 @@ impl LogDiscovery {
         self
     }
 
-    /// Bounds discovery at `end`: no checkpoint or commit after it is returned.
+    /// Bounds discovery at `end`: no checkpoint or commit after it is returned. The
+    /// discovered version can be earlier than `end`.
     pub fn with_end_version(mut self, end: Version) -> Self {
         self.end = Some(end);
+        self.require_end = false;
+        self
+    }
+
+    /// Selects an exact version using the configured discovery sources.
+    ///
+    /// A missing target returns [`KernelError::MissingVersion`]. Caller-supplied names and probe
+    /// anchors are taken as evidence for the versions they describe without checking storage.
+    /// If the probe starts at the target, its anchor sets the reported frontier independently
+    /// of the earlier checkpoint files returned.
+    pub fn at_version(mut self, version: Version) -> Self {
+        self.end = Some(version);
+        self.require_end = true;
         self
     }
 
@@ -221,7 +240,7 @@ impl LogDiscovery {
                 ))
             );
         }
-        match &self.commits {
+        let result = match &self.commits {
             CommitDiscovery::List => self.run_listing(engine, &log_root),
             CommitDiscovery::ProbeByName { after, stop } => {
                 self.run_probe(engine, &log_root, *after, *stop)
@@ -231,7 +250,23 @@ impl LogDiscovery {
                 through,
                 sizes,
             } => self.run_known(engine, &log_root, *from, *through, sizes),
-        }
+        };
+        let Some(target) = self.end.filter(|_| self.require_end) else {
+            return result;
+        };
+        let found = match result {
+            Err(KernelError::EmptyLog) => return Err(KernelError::MissingVersion(target)),
+            result => result?,
+        };
+        let anchor_is_target = matches!(
+            self.commits,
+            CommitDiscovery::ProbeByName { after, .. } if after == target
+        );
+        require!(
+            found.files.version() == Some(target) || anchor_is_target,
+            KernelError::MissingVersion(target)
+        );
+        Ok(found)
     }
 
     // === Listing ===
@@ -241,9 +276,12 @@ impl LogDiscovery {
         let (start, known_parts, hint) = match &self.checkpoint {
             CheckpointSource::Known(parts) => {
                 let set = LogFileSet::try_new(parts.clone(), vec![])?;
-                let version = set.checkpoint_version().unwrap_or(0);
-                let start = if parts.is_empty() { 0 } else { version + 1 };
-                (start, Some(parts.clone()), None)
+                match set.checkpoint_version() {
+                    Some(version) if self.end.is_none_or(|end| version <= end) => {
+                        (version.saturating_add(1), Some(parts.clone()), None)
+                    }
+                    _ => (0, Some(vec![]), None),
+                }
             }
             CheckpointSource::ReadLastCheckpoint { on_missing } => {
                 let hint = read_hint(engine, log_root)?
@@ -435,9 +473,10 @@ impl LogDiscovery {
             .filter(|c| checkpoint_version.is_none_or(|cv| c.version() > cv))
             .collect();
         let files = LogFileSet::try_new(checkpoint, commits)?;
-        let latest = match files.version() {
-            Some(version) => version,
-            None => after,
+        let latest = if self.require_end && self.end == Some(after) {
+            after
+        } else {
+            files.version().unwrap_or(after)
         };
         let original_commits = self.named_originals(log_root, originals, latest)?;
         Ok(DiscoveredLog {
@@ -498,7 +537,14 @@ impl LogDiscovery {
     /// [`MissingHintedCheckpoint::RecoverOlder`], so a missing one can be recovered from).
     fn named_checkpoint(&self, engine: &dyn Engine, log_root: &Url) -> KernelResult<Vec<LogFile>> {
         match &self.checkpoint {
-            CheckpointSource::Known(parts) => Ok(parts.clone()),
+            CheckpointSource::Known(parts) => {
+                if parts_version(parts)
+                    .is_some_and(|version| self.end.is_some_and(|end| version > end))
+                {
+                    return Ok(vec![]);
+                }
+                Ok(parts.clone())
+            }
             CheckpointSource::None => Ok(vec![]),
             CheckpointSource::ReadLastCheckpoint { on_missing } => {
                 let Some(hint) = read_hint(engine, log_root)?

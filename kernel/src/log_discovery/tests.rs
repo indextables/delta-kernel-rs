@@ -17,6 +17,7 @@ use crate::{FileSlice, KernelResultIterator, StorageHandler};
 struct Requests {
     lists: Vec<String>,
     probes: Vec<String>,
+    heads: Vec<String>,
     reads: Vec<String>,
 }
 
@@ -31,6 +32,7 @@ impl StorageHandler for RecordingStorage {
         path: &Url,
         end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.requests.lock().unwrap().lists.push(name(path));
         self.inner.list_from(path, end)
     }
 
@@ -68,6 +70,7 @@ impl StorageHandler for RecordingStorage {
     }
 
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+        self.requests.lock().unwrap().heads.push(name(path));
         self.inner.head(path)
     }
 
@@ -525,4 +528,152 @@ fn default_probe_maps_not_found_to_none() {
         .probe(&log_root.join("00000000000000000001.json").unwrap())
         .unwrap();
     assert_eq!(missing, None);
+}
+
+#[test]
+fn a_probe_cannot_establish_the_latest_version_past_a_gap() {
+    let table = Table::new();
+    table.commits([0, 2]);
+    let (engine, requests) = table.engine();
+    let discovery = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None);
+    let found = discovery
+        .clone()
+        .with_commit_discovery(probe(0, ProbeStop::UntilNotFound))
+        .run(engine.as_ref())
+        .unwrap();
+    assert_eq!(found.latest, 0);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.probes, [format!("{:020}.json", 1)]);
+        assert!(requests.lists.is_empty());
+        assert!(requests.heads.is_empty());
+        assert!(requests.reads.is_empty());
+    }
+    assert!(matches!(
+        discovery.run(engine.as_ref()),
+        Err(KernelError::MissingVersion(1))
+    ));
+}
+
+#[test]
+fn an_exact_version_is_required_to_exist() {
+    let table = Table::new();
+    table.commits(0..=2);
+    let (engine, _) = table.engine();
+    let discovery = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None);
+    assert_eq!(
+        discovery
+            .clone()
+            .with_end_version(3)
+            .run(engine.as_ref())
+            .unwrap()
+            .latest,
+        2
+    );
+    assert!(matches!(
+        discovery.at_version(3).run(engine.as_ref()),
+        Err(KernelError::MissingVersion(3))
+    ));
+}
+
+#[test]
+fn exact_known_range_uses_only_versions_covered_by_the_supplied_names() {
+    let table = Table::new();
+    let (engine, requests) = table.engine();
+    let discovery = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(CommitDiscovery::Known {
+            from: 5,
+            through: 7,
+            sizes: vec![],
+        });
+    assert!(matches!(
+        discovery.clone().at_version(3).run(engine.as_ref()),
+        Err(KernelError::MissingVersion(3))
+    ));
+    assert_eq!(
+        discovery
+            .at_version(6)
+            .run(engine.as_ref())
+            .unwrap()
+            .files
+            .version(),
+        Some(6)
+    );
+    assert_eq!(*requests.lock().unwrap(), Requests::default());
+}
+
+#[test]
+fn exact_listing_of_an_empty_log_returns_the_missing_target() {
+    let table = Table::new();
+    let (engine, requests) = table.engine();
+    let result = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .at_version(3)
+        .run(engine.as_ref());
+    assert!(matches!(result, Err(KernelError::MissingVersion(3))));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.lists.len(), 1);
+    assert!(requests.heads.is_empty());
+    assert!(requests.probes.is_empty());
+    assert!(requests.reads.is_empty());
+}
+
+#[test]
+fn exact_probe_with_a_later_target_stops_at_the_first_miss() {
+    let table = Table::new();
+    table.commits([0, 2]);
+    let (engine, requests) = table.engine();
+    let result = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::None)
+        .with_commit_discovery(probe(0, ProbeStop::UntilNotFound))
+        .at_version(2)
+        .run(engine.as_ref());
+    assert!(matches!(result, Err(KernelError::MissingVersion(2))));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.probes, [format!("{:020}.json", 1)]);
+    assert!(requests.lists.is_empty());
+    assert!(requests.heads.is_empty());
+    assert!(requests.reads.is_empty());
+}
+
+#[test]
+fn exact_probe_accepts_the_anchor_with_an_earlier_known_checkpoint() {
+    let table = Table::new();
+    let (engine, requests) = table.engine();
+    let path = table
+        .root
+        .log_root()
+        .unwrap()
+        .join("00000000000000000002.checkpoint.parquet")
+        .unwrap();
+    let checkpoint = LogFile::try_new(path, Some(100)).unwrap();
+
+    let found = table
+        .discovery()
+        .with_checkpoint_source(CheckpointSource::Known(vec![checkpoint]))
+        .with_commit_discovery(probe(5, ProbeStop::UntilNotFound))
+        .with_original_commits(3)
+        .at_version(5)
+        .run(engine.as_ref())
+        .unwrap();
+
+    assert_eq!(found.latest, 5);
+    assert_eq!(found.files.checkpoint_version(), Some(2));
+    assert_eq!(
+        found
+            .original_commits
+            .iter()
+            .map(LogFile::version)
+            .collect::<Vec<_>>(),
+        [3, 4, 5]
+    );
+    assert_eq!(*requests.lock().unwrap(), Requests::default());
 }
