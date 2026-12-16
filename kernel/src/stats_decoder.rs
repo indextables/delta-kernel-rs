@@ -296,6 +296,7 @@ mod tests {
             (r#"{"maxValues":{"numRecords":99}}"#, None),
             (r#"{"numRecords":-1}"#, None),
             (r#"{"numRecords":1.0}"#, None),
+            (r#"{"numRecords":1e0}"#, None),
             (r#"{"numRecords":"1"}"#, None),
             (r#"{"numRecords":null}"#, None),
             (r#"{"numRecords":18446744073709551616}"#, None),

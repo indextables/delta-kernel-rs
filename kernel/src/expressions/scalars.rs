@@ -1608,13 +1608,26 @@ mod tests {
     #[test]
     fn decimal_partition_text_is_rescaled_exactly() -> KernelResult<()> {
         let decimal = PrimitiveType::decimal(10, 2)?;
-        for (raw, unscaled) in [("1", 100), ("+1.2300", 123), ("-.05", -5), ("125e-2", 125)] {
+        for (raw, unscaled) in [
+            ("1", 100),
+            ("+1.2300", 123),
+            ("-.05", -5),
+            ("125e-2", 125),
+            ("0e-9223372036854775808", 0),
+        ] {
             assert_eq!(
                 decimal.parse_partition_value(raw)?,
                 Scalar::decimal(unscaled, 10, 2)?
             );
         }
-        for raw in ["1.001", "100000000", ".", "0.-0", "1e-9223372036854775808"] {
+        for raw in [
+            "1.001",
+            "100000000",
+            ".",
+            "0.-0",
+            "1e-9223372036854775808",
+            "1e9223372036854775807",
+        ] {
             assert!(
                 matches!(
                     decimal.parse_partition_value(raw),
