@@ -1696,6 +1696,57 @@ mod tests {
         Ok(())
     }
 
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001
+    #[test]
+    fn decimal_partition_zero_has_no_exponent_limit() -> KernelResult<()> {
+        let decimal = PrimitiveType::decimal(10, 2)?;
+        for raw in ["0e9223372036854775808", "-0.00e-9223372036854775809"] {
+            assert_eq!(
+                decimal.parse_partition_value(raw)?,
+                Scalar::decimal(0, 10, 2)?
+            );
+        }
+        for raw in ["1e9223372036854775808", "0e+", "0e9223372036854775808x"] {
+            assert!(
+                matches!(
+                    decimal.parse_partition_value(raw),
+                    Err(KernelError::ParseError(..))
+                ),
+                "{raw}"
+            );
+        }
+        Ok(())
+    }
+
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001, CORE-SRD-PART-002, CORE-SRD-PART-003
+    #[test]
+    fn timestamp_partition_requires_a_date_time_separator() -> KernelResult<()> {
+        let raw = "2024-01-0203:04:05";
+        for dtype in [PrimitiveType::Timestamp, PrimitiveType::TimestampNtz] {
+            assert!(
+                matches!(
+                    dtype.parse_partition_value(raw),
+                    Err(KernelError::ParseError(..))
+                ),
+                "{dtype}"
+            );
+            assert_eq!(
+                dtype.parse_partition_value("2024-01-02 03:04:05")?,
+                dtype.parse_scalar("2024-01-02 03:04:05")?
+            );
+        }
+        assert_eq!(
+            PrimitiveType::Timestamp.parse_partition_value("2024-01-02T03:04:05Z")?,
+            PrimitiveType::Timestamp.parse_scalar("2024-01-02T03:04:05Z")?
+        );
+        assert!(
+            PrimitiveType::TimestampNtz
+                .parse_partition_value("2024-01-02T03:04:05")
+                .is_err()
+        );
+        Ok(())
+    }
+
     fn expect_fail_parse(raw: &str, prec: u8, scale: u8) {
         let s = PrimitiveType::decimal(prec, scale).unwrap();
         match s.parse_scalar(raw) {
