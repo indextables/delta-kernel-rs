@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
@@ -196,6 +197,28 @@ pub(crate) struct LastCheckpointV2 {
     /// without reading the checkpoint file. Dropped to `None` by
     /// [`LastCheckpointHint::drop_oversized_fields`] when the count exceeds the threshold.
     pub(crate) non_file_actions: Option<Vec<HintAction>>,
+}
+
+/// The fields needed to recognize and locate the files a checkpoint hint names.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointNameFields {
+    version: Version,
+    size: i64,
+    parts: Option<usize>,
+    size_in_bytes: Option<i64>,
+    v2_checkpoint: Option<V2CheckpointNameFields>,
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    checkpoint_type: Option<CheckpointType>,
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    amt_checkpoint: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V2CheckpointNameFields {
+    path: String,
+    size_in_bytes: Option<i64>,
 }
 
 /// One element of [`LastCheckpointV2`]'s `non_file_actions`. A log action is exactly one action
@@ -393,6 +416,47 @@ impl LastCheckpointHint {
         Ok(hint.drop_oversized_fields())
     }
 
+    fn from_bytes_for_names(bytes: &[u8]) -> serde_json::Result<Self> {
+        // Serde's ignored-string path checks escape syntax without validating UTF-8.
+        let text = std::str::from_utf8(bytes).map_err(serde_json::Error::custom)?;
+        if !text
+            .trim_start_matches([' ', '\t', '\n', '\r'])
+            .starts_with('{')
+        {
+            return Err(serde_json::Error::custom(
+                "checkpoint hint must be an object",
+            ));
+        }
+        let fields: CheckpointNameFields = serde_json::from_str(text)?;
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if fields.checkpoint_type.is_some() || fields.amt_checkpoint.is_some() {
+            return Err(serde_json::Error::custom(
+                "hint does not name a file checkpoint",
+            ));
+        }
+        Ok(Self {
+            version: fields.version,
+            size: fields.size,
+            parts: fields.parts,
+            size_in_bytes: fields.size_in_bytes,
+            num_of_add_files: None,
+            checkpoint_schema: None,
+            checksum: None,
+            tags: None,
+            v2_checkpoint: fields.v2_checkpoint.map(|v2| LastCheckpointV2 {
+                path: v2.path,
+                size_in_bytes: v2.size_in_bytes,
+                modification_time: None,
+                sidecar_files: None,
+                non_file_actions: None,
+            }),
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_type: None,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            amt_checkpoint: None,
+        })
+    }
+
     /// Drops `sidecarFiles` / `nonFileActions` over the threshold. Drops the whole field, never
     /// truncates. Absent means info missing, so this only loses an optimization.
     fn drop_oversized_fields(mut self) -> Self {
@@ -441,7 +505,32 @@ impl LastCheckpointHint {
     /// event per call when metrics reporting is enabled. Empty or invalid hints report
     /// [`LastCheckpointReadOutcome::Invalid`], while a file-not-found error reports
     /// [`LastCheckpointReadOutcome::NotFound`].
-    // @spec CORE-DKE-STO-013, CORE-TAIL-PLN-014, CORE-SRD-DLT-3602
+    pub(crate) fn try_read(
+        storage: &dyn StorageHandler,
+        log_root: &Url,
+        metric_context: &SnapshotLoadMetricContext,
+    ) -> KernelResult<Option<Self>> {
+        Self::try_read_with(
+            storage,
+            log_root,
+            metric_context,
+            Self::from_bytes_with_oversized_fields_dropped,
+        )
+    }
+
+    pub(crate) fn try_read_for_names(
+        storage: &dyn StorageHandler,
+        log_root: &Url,
+        metric_context: &SnapshotLoadMetricContext,
+    ) -> KernelResult<Option<Self>> {
+        Self::try_read_with(
+            storage,
+            log_root,
+            metric_context,
+            Self::from_bytes_for_names,
+        )
+    }
+
     #[instrument(
         name = LAST_CHECKPOINT_READ_SPAN,
         skip_all,
@@ -454,16 +543,23 @@ impl LastCheckpointHint {
         ),
         err
     )]
-    pub(crate) fn try_read(
+    fn try_read_with(
         storage: &dyn StorageHandler,
         log_root: &Url,
         metric_context: &SnapshotLoadMetricContext,
-    ) -> KernelResult<Option<LastCheckpointHint>> {
+        parse: impl FnOnce(&[u8]) -> serde_json::Result<Self>,
+    ) -> KernelResult<Option<Self>> {
         let file_path = Self::path(log_root)?;
         match storage.read_small_file((file_path, None)) {
             Ok(data) => {
-                let result = Self::from_bytes_with_oversized_fields_dropped(&data)
-                    .inspect_err(|e| warn!("invalid _last_checkpoint JSON: {e}"))
+                let result = parse(&data)
+                    .inspect_err(|e| {
+                        warn!(
+                            line = e.line(),
+                            column = e.column(),
+                            "invalid _last_checkpoint JSON"
+                        )
+                    })
                     .ok()
                     .filter(|hint| {
                         // Unrecognized or inconsistent AMT fields also require log replay.

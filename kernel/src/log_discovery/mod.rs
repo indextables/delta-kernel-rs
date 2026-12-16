@@ -29,7 +29,7 @@ use crate::path::{
 use crate::utils::require;
 use crate::{
     Engine, FileMeta, FileSize, KernelError, KernelResult, KernelResultIterator, ReferenceKind,
-    ShallowFile, TableRoot, Version,
+    ShallowFile, StorageHandler, TableRoot, Version,
 };
 
 /// Where [`LogDiscovery`] finds the checkpoint it starts from.
@@ -877,10 +877,46 @@ impl CheckpointNames {
         engine: &dyn Engine,
         through: Version,
     ) -> KernelResult<Option<Self>> {
+        Self::read_with(root, engine, through, LastCheckpointHint::try_read)
+    }
+
+    /// Reads only the fields needed to select and name a file checkpoint at or below the requested
+    /// version. Optional schema and embedded checkpoint actions are skipped.
+    ///
+    /// A missing or unusable hint returns `None`. Storage errors other than file-not-found
+    /// propagate.
+    // @spec CORE-DKE-STO-013, CORE-DKE-STO-014
+    pub fn read_projected(
+        root: &TableRoot,
+        engine: &dyn Engine,
+        through: Version,
+    ) -> KernelResult<Option<Self>> {
+        Self::read_with(
+            root,
+            engine,
+            through,
+            LastCheckpointHint::try_read_for_names,
+        )
+    }
+
+    fn read_with(
+        root: &TableRoot,
+        engine: &dyn Engine,
+        through: Version,
+        read: impl FnOnce(
+            &dyn StorageHandler,
+            &Url,
+            &SnapshotLoadMetricContext,
+        ) -> KernelResult<Option<LastCheckpointHint>>,
+    ) -> KernelResult<Option<Self>> {
         let log_root = root.log_root()?;
-        Ok(read_hint(engine, &log_root)?
-            .filter(|hint| hint.version <= through)
-            .map(|hint| Self { log_root, hint }))
+        Ok(read(
+            engine.storage_handler().as_ref(),
+            &log_root,
+            &hint_metric_context(),
+        )?
+        .filter(|hint| hint.version <= through)
+        .map(|hint| Self { log_root, hint }))
     }
 
     /// The hint's checkpoint version.
@@ -915,13 +951,20 @@ impl CheckpointNames {
 
 /// Reads `_last_checkpoint`, returning `None` when it is missing or unusable.
 fn read_hint(engine: &dyn Engine, log_root: &Url) -> KernelResult<Option<LastCheckpointHint>> {
-    let context = SnapshotLoadMetricContext {
+    LastCheckpointHint::try_read(
+        engine.storage_handler().as_ref(),
+        log_root,
+        &hint_metric_context(),
+    )
+}
+
+fn hint_metric_context() -> SnapshotLoadMetricContext {
+    SnapshotLoadMetricContext {
         operation_id: MetricId::new(),
         correlation_id: None,
         is_catalog_managed: false,
         load_type: SnapshotLoadType::Full,
-    };
-    LastCheckpointHint::try_read(engine.storage_handler().as_ref(), log_root, &context)
+    }
 }
 
 /// The checkpoint parts `_last_checkpoint` names, taken by name.
