@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
@@ -57,8 +59,9 @@ pub(crate) struct LastCheckpointHint {
     pub(crate) checksum: Option<String>,
     /// Additional metadata about the last checkpoint.
     pub(crate) tags: Option<HashMap<String, String>>,
-    /// For a V2 checkpoint, the embedded V2 checkpoint info. Identifies the specific checkpoint
-    /// file the hint describes. Absent for V1 / classic checkpoints.
+    /// The embedded V2 checkpoint info as a JSON object, identifying the checkpoint file the
+    /// hint describes. Absent for V1 / classic checkpoints.
+    #[serde(default, deserialize_with = "deserialize_v2_checkpoint")]
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
     /// The checkpoint format the writer recorded in `_last_checkpoint`.
@@ -568,6 +571,49 @@ impl LastCheckpointV2 {
     }
 }
 
+fn deserialize_v2_checkpoint<'de, D>(
+    deserializer: D,
+) -> KernelResult<Option<LastCheckpointV2>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalV2;
+    impl<'de> Visitor<'de> for OptionalV2 {
+        type Value = Option<LastCheckpointV2>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a V2 checkpoint object or null")
+        }
+
+        fn visit_none<E>(self) -> KernelResult<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> KernelResult<Self::Value, D::Error> {
+            // The derived struct decoder also accepts positional sequences.
+            deserializer.deserialize_map(V2Object).map(Some)
+        }
+    }
+
+    struct V2Object;
+    impl<'de> Visitor<'de> for V2Object {
+        type Value = LastCheckpointV2;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a V2 checkpoint object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> KernelResult<Self::Value, A::Error> {
+            LastCheckpointV2::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_option(OptionalV2)
+}
+
 fn record_read_outcome(outcome: LastCheckpointReadOutcome) {
     tracing::Span::current().record("outcome", outcome.as_ref());
 }
@@ -614,6 +660,15 @@ mod tests {
     #[case::valid(
         ReadBehavior::Data(br#"{"version": 5, "size": 10}"#),
         LastCheckpointReadOutcome::Success,
+        false
+    )]
+    #[case::v2_checkpoint_array(
+        ReadBehavior::Data(
+            br#"{"version": 5, "size": 10, "v2Checkpoint": [
+                "00000000000000000005.checkpoint.00000000-0000-4000-8000-000000000001.json",
+                123, 1, null, null]}"#
+        ),
+        LastCheckpointReadOutcome::Invalid,
         false
     )]
     #[case::empty_file(ReadBehavior::Data(b""), LastCheckpointReadOutcome::Invalid, false)]
