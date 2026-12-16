@@ -23,11 +23,10 @@ use crate::{EngineData, KernelError, KernelResult, RowVisitor};
 
 /// File-level statistics for a table version: total file count, size, and histogram.
 ///
-/// Obtained via [`Snapshot::get_file_stats_if_present`] or [`Crc::file_stats()`]. Returns
+/// Obtained via [`Snapshot::get_file_stats_if_present`] or `Crc::file_stats()`. Returns
 /// `None` when the source CRC's `file_stats_state` is not `Complete`.
 ///
 /// [`Snapshot::get_file_stats_if_present`]: crate::snapshot::Snapshot::get_file_stats_if_present
-/// [`Crc::file_stats()`]: super::Crc::file_stats
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileStats {
     /// Number of active [`Add`](crate::actions::Add) file actions in this table version.
@@ -73,14 +72,12 @@ impl FileStats {
         })
     }
 
-    /// Returns the number of active [`Add`](crate::actions::Add) file actions in this table
-    /// version.
+    /// Returns the number of active `Add` file actions in this table version.
     pub fn num_files(&self) -> i64 {
         self.num_files
     }
 
-    /// Returns the total size of the table in bytes (sum of all active
-    /// [`Add`](crate::actions::Add) file sizes).
+    /// Returns the total size of the table in bytes (sum of all active `Add` file sizes).
     pub fn table_size_bytes(&self) -> i64 {
         self.table_size_bytes
     }
