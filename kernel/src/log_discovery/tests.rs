@@ -186,11 +186,17 @@ fn listed_frontier_uses_one_listing(
     }
     // This newer multipart checkpoint is incomplete and cannot supersede a gap or
     // claim a higher frontier.
-    table.put("00000000000000000018.checkpoint.0000000002.0000000002.parquet", "checkpoint");
+    table.put(
+        "00000000000000000018.checkpoint.0000000002.0000000002.parquet",
+        "checkpoint",
+    );
     let (engine, requests) = table.engine();
 
     let found = discover_listed_frontier(engine.as_ref(), &table.root).unwrap();
-    assert_eq!(found.checkpoint.as_ref().map(LogFile::version), expected_base);
+    assert_eq!(
+        found.checkpoint.as_ref().map(LogFile::version),
+        expected_base
+    );
     assert_eq!(found.state, expected_state);
     let requests = requests.lock().unwrap();
     assert_eq!(requests.lists.len(), 1);
@@ -203,15 +209,36 @@ fn listed_frontier_uses_one_listing(
 fn listed_frontier_keeps_the_first_completed_checkpoint_at_the_selected_version() {
     let table = Table::new();
     table.checkpoint(9).commits([11]);
-    table.put("00000000000000000009.checkpoint.0000000001.0000000002.parquet", "part 1");
-    table.put("00000000000000000009.checkpoint.0000000002.0000000002.parquet", "part 2");
-    table.put("00000000000000000009.checkpoint.aee8e15e-65f4-4b1e-8b41-bc976f488119.json", "{}");
+    table.put(
+        "00000000000000000009.checkpoint.0000000001.0000000002.parquet",
+        "part 1",
+    );
+    table.put(
+        "00000000000000000009.checkpoint.0000000002.0000000002.parquet",
+        "part 2",
+    );
+    table.put(
+        "00000000000000000009.checkpoint.aee8e15e-65f4-4b1e-8b41-bc976f488119.json",
+        "{}",
+    );
     let (engine, requests) = table.engine();
 
     let found = discover_listed_frontier(engine.as_ref(), &table.root).unwrap();
     let file = found.checkpoint.unwrap();
-    assert_eq!(file.kind(), LogFileKind::CheckpointPart { part: 1, num_parts: 2 });
-    assert_eq!(found.state, ListedFrontierState::Gap { missing: 10, next_commit: 11 });
+    assert_eq!(
+        file.kind(),
+        LogFileKind::CheckpointPart {
+            part: 1,
+            num_parts: 2
+        }
+    );
+    assert_eq!(
+        found.state,
+        ListedFrontierState::Gap {
+            missing: 10,
+            next_commit: 11
+        }
+    );
     assert_eq!(requests.lock().unwrap().lists.len(), 1);
 }
 
@@ -224,7 +251,10 @@ fn listed_frontier_distinguishes_an_empty_log_from_incomplete_checkpoint_parts()
         discover_listed_frontier(engine.as_ref(), &table.root),
         Err(KernelError::EmptyLog)
     ));
-    table.put("00000000000000000009.checkpoint.0000000001.0000000002.parquet", "part 1");
+    table.put(
+        "00000000000000000009.checkpoint.0000000001.0000000002.parquet",
+        "part 1",
+    );
     let found = discover_listed_frontier(engine.as_ref(), &table.root).unwrap();
     assert!(found.checkpoint.is_none());
     assert_eq!(found.state, ListedFrontierState::IncompleteCheckpoint);

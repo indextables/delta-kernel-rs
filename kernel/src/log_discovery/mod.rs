@@ -408,6 +408,155 @@ fn materialize_file(log_root: &Url, path: &CompactLogPath) -> KernelResult<LogFi
     ))
 }
 
+/// The latest readable frontier, or the earliest witnessed hole in its commit history.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListedFrontierState {
+    /// The selected checkpoint and its following commits form a readable frontier.
+    Contiguous {
+        /// The latest listed commit or complete checkpoint, whichever is newer.
+        latest: Version,
+        /// The start of the commit run ending at `latest`, if a commit exists there.
+        run_start: Option<Version>,
+    },
+    /// A listed commit witnesses a gap after the selected checkpoint (or from version zero).
+    Gap {
+        /// The first missing commit.
+        missing: Version,
+        /// The first listed commit above the missing version.
+        next_commit: Version,
+    },
+    /// Checkpoint parts exist, but there is no complete checkpoint and no commit.
+    IncompleteCheckpoint,
+}
+
+/// A frontier obtained from one listing, without retaining the listed commits.
+#[derive(Debug)]
+pub struct ListedFrontier {
+    /// The first file of the first completed checkpoint at the newest complete version.
+    /// For a multipart checkpoint its kind includes the number of parts.
+    pub checkpoint: Option<LogFile>,
+    /// The commit-run or gap evidence above the selected checkpoint.
+    pub state: ListedFrontierState,
+}
+
+/// Visits the immediate log keys from the start through exhaustion. The first complete
+/// checkpoint at a version wins ties, and a newer complete checkpoint replaces the base
+/// and any earlier gap. This checks names only. Consumers that replay log actions must
+/// still read and validate the selected files.
+///
+/// Returns [`KernelError::EmptyLog`] when the listing contains no commit or checkpoint name.
+// @spec CORE-DKE-KRN-020
+pub fn discover_listed_frontier(
+    engine: &dyn Engine,
+    root: &TableRoot,
+) -> KernelResult<ListedFrontier> {
+    let log_root = root.log_root()?;
+    let in_delta_log_dir = is_delta_log_directory(&log_root);
+    let mut checkpoint = None;
+    let mut group_version = None;
+    let mut saw_checkpoint_part = false;
+    let mut parts: BTreeMap<u32, (u32, CompactLogPath)> = BTreeMap::new();
+    let mut commit_run: Option<(Version, Version)> = None;
+    let mut gap = None;
+    engine
+        .storage_handler()
+        .visit_shallow(&log_root, None, None, &mut |entry| {
+            let Some(path) = parse_shallow_entry(entry, in_delta_log_dir) else {
+                return Ok(());
+            };
+            let version = path.version;
+            if group_version != Some(version) {
+                parts.clear();
+                group_version = Some(version);
+            }
+            let base = checkpoint.as_ref().map(LogFile::version);
+            if path.file_type == LogPathFileType::Commit {
+                let last = commit_run.map(|(_, last)| last);
+                let expected = base
+                    .into_iter()
+                    .chain(last)
+                    .max()
+                    .map_or(0, |previous| previous.saturating_add(1));
+                if version > expected {
+                    gap.get_or_insert(ListedFrontierState::Gap {
+                        missing: expected,
+                        next_commit: version,
+                    });
+                }
+                if let Some((_, last)) = &mut commit_run
+                    && last.checked_add(1) == Some(version)
+                {
+                    *last = version;
+                } else if last.is_none_or(|last| last < version) {
+                    commit_run = Some((version, version));
+                }
+                return Ok(());
+            }
+            if base == Some(version) {
+                return Ok(());
+            }
+            let first = match path.file_type {
+                LogPathFileType::ClassicCheckpoint | LogPathFileType::UuidCheckpoint => path,
+                LogPathFileType::MultiPartCheckpoint {
+                    part_num: 1,
+                    num_parts: 1,
+                } => path,
+                LogPathFileType::MultiPartCheckpoint {
+                    part_num,
+                    num_parts,
+                } => {
+                    saw_checkpoint_part = true;
+                    if part_num == 1 {
+                        parts.entry(num_parts).or_insert((1, path));
+                        return Ok(());
+                    }
+                    // For any one part count, the fixed-width part names arrive in part order.
+                    let Some((last, _)) = parts.get_mut(&num_parts) else {
+                        return Ok(());
+                    };
+                    if last.checked_add(1) != Some(part_num) {
+                        return Ok(());
+                    }
+                    *last = part_num;
+                    if part_num < num_parts {
+                        return Ok(());
+                    }
+                    parts
+                        .remove(&num_parts)
+                        .expect("completed checkpoint group")
+                        .1
+                }
+                _ => return Ok(()),
+            };
+            checkpoint = Some(materialize_file(&log_root, &first)?);
+            gap = None;
+            parts.clear();
+            Ok(())
+        })?;
+
+    let base = checkpoint.as_ref().map(LogFile::version);
+    let state = if let Some(gap) = gap {
+        gap
+    } else if let Some((start, last)) =
+        commit_run.filter(|&(_, last)| base.is_none_or(|base| last >= base))
+    {
+        ListedFrontierState::Contiguous {
+            latest: last,
+            run_start: Some(start),
+        }
+    } else if let Some(latest) = base {
+        ListedFrontierState::Contiguous {
+            latest,
+            run_start: None,
+        }
+    } else if saw_checkpoint_part {
+        ListedFrontierState::IncompleteCheckpoint
+    } else {
+        return Err(KernelError::EmptyLog);
+    };
+    Ok(ListedFrontier { checkpoint, state })
+}
+
 impl LogDiscovery {
     /// Creates a discovery for the table at `root` with the default sources.
     pub fn new(root: TableRoot) -> Self {
