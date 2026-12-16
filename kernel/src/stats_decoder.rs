@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 use crate::expressions::{ColumnName, Scalar};
@@ -118,6 +119,18 @@ impl StatsDecoder {
         Ok(Self { columns })
     }
 
+    /// Decodes the last top-level `numRecords` member of one JSON statistics object.
+    ///
+    /// The count must be an unsigned 64-bit JSON integer. Malformed text or an absent or
+    /// undecodable member yields `None`. Other values are checked for JSON syntax and skipped.
+    // @spec CORE-DKE-KRN-022, CORE-TAIL-CNT-002
+    pub fn decode_num_records(stats: &str) -> Option<u64> {
+        let mut decoder = serde_json::Deserializer::from_str(stats);
+        let raw = decoder.deserialize_map(NumRecords).ok()?;
+        decoder.end().ok()?;
+        raw?.get().parse().ok()
+    }
+
     /// Decodes `stats`, never failing: text that is not a JSON object yields no statistics.
     pub fn decode(&self, stats: &str) -> FileStatistics {
         let Some(top) = members(stats) else {
@@ -150,6 +163,38 @@ impl StatsDecoder {
                 })
                 .collect(),
         }
+    }
+}
+
+struct NumRecords;
+
+impl<'de> Visitor<'de> for NumRecords {
+    type Value = Option<&'de RawValue>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a file statistics object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(field_identifier)]
+        enum Field {
+            #[serde(rename = "numRecords")]
+            NumRecords,
+            #[serde(other)]
+            Other,
+        }
+
+        let mut count = None;
+        while let Some(key) = map.next_key()? {
+            match key {
+                Field::NumRecords => count = Some(map.next_value()?),
+                Field::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(count)
     }
 }
 
