@@ -1122,6 +1122,25 @@ impl PrimitiveType {
         }
     }
 
+    /// Parses recorded Delta partition text as this primitive type.
+    ///
+    /// Empty text is a typed NULL. A decimal value must be representable exactly at the
+    /// declared precision and scale. Other types use the encoding of [`Self::parse_scalar`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::ParseError`] when the partition text cannot be parsed at this type.
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001, CORE-SRD-PART-016
+    pub fn parse_partition_value(&self, raw: &str) -> KernelResult<Scalar> {
+        match self {
+            Self::Decimal(dtype) if !raw.is_empty() => rescale_partition_decimal(raw, *dtype)
+                .and_then(|bits| DecimalData::try_new(bits, *dtype).ok())
+                .map(Scalar::Decimal)
+                .ok_or_else(|| self.parse_error(raw)),
+            _ => self.parse_scalar(raw),
+        }
+    }
+
     /// Casts an empty partition-value string to its target [`Scalar`], or `None` for a null value.
     ///
     /// An empty string is a value for a string or binary column (the empty string / empty bytes)
@@ -1205,6 +1224,43 @@ impl PrimitiveType {
             .map(Scalar::Decimal)
             .map_err(|_| parse_error())
     }
+}
+
+/// Returns the unscaled integer when the numeric partition text is exact at the target scale.
+fn rescale_partition_decimal(raw: &str, dtype: DecimalType) -> Option<i128> {
+    let unsigned = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(pos) => (&unsigned[..pos], unsigned[pos + 1..].parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = whole.len() + fraction.len();
+    if digits == 0 {
+        return None;
+    }
+
+    // The digits represent the value times 10^(fraction.len() - exponent).
+    let shift = i128::from(exponent) + i128::from(dtype.scale()) - fraction.len() as i128;
+    let dropped = usize::try_from((-shift).max(0)).unwrap_or(usize::MAX);
+    let kept = digits.saturating_sub(dropped);
+    let mut value = 0i128;
+    for (index, byte) in whole.bytes().chain(fraction.bytes()).enumerate() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if index < kept {
+            value = value
+                .checked_mul(10)?
+                .checked_add(i128::from(byte - b'0'))?;
+        } else if byte != b'0' {
+            return None;
+        }
+    }
+    if value != 0 && shift > 0 {
+        let power = 10i128.checked_pow(u32::try_from(shift).ok()?)?;
+        value = value.checked_mul(power)?;
+    }
+    Some(if raw.starts_with('-') { -value } else { value })
 }
 
 // === ANSI interval literal parsing ===
