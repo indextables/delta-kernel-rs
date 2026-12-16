@@ -125,6 +125,11 @@ impl StatsDecoder {
     /// undecodable member yields `None`. Other values are checked for JSON syntax and skipped.
     // @spec CORE-DKE-KRN-022, CORE-TAIL-CNT-002
     pub fn decode_num_records(stats: &str) -> Option<u64> {
+        // serde_json reports a non-object's type in its error and can copy a whole string.
+        let stats = stats.trim_start_matches([' ', '\t', '\n', '\r']);
+        if !stats.starts_with('{') {
+            return None;
+        }
         let mut decoder = serde_json::Deserializer::from_str(stats);
         let raw = decoder.deserialize_map(NumRecords).ok()?;
         decoder.end().ok()?;

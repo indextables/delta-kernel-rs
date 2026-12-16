@@ -1137,6 +1137,19 @@ impl PrimitiveType {
                 .and_then(|bits| DecimalData::try_new(bits, *dtype).ok())
                 .map(Scalar::Decimal)
                 .ok_or_else(|| self.parse_error(raw)),
+            Self::Timestamp | Self::TimestampNtz if !raw.is_empty() => {
+                let separated = match self {
+                    Self::Timestamp => raw.split_once([' ', 'T', 't']),
+                    _ => raw.split_once(' '),
+                };
+                require!(
+                    separated.is_some_and(|(date, time)| {
+                        !date.is_empty() && time.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    }),
+                    self.parse_error(raw)
+                );
+                self.parse_scalar(raw)
+            }
             _ => self.parse_scalar(raw),
         }
     }
@@ -1230,14 +1243,29 @@ impl PrimitiveType {
 fn rescale_partition_decimal(raw: &str, dtype: DecimalType) -> Option<i128> {
     let unsigned = raw.strip_prefix(['+', '-']).unwrap_or(raw);
     let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
-        Some(pos) => (&unsigned[..pos], unsigned[pos + 1..].parse::<i64>().ok()?),
-        None => (unsigned, 0),
+        Some(pos) => {
+            let text = &unsigned[pos + 1..];
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            (&unsigned[..pos], text.parse::<i64>().ok())
+        }
+        None => (unsigned, Some(0)),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let digits = whole.len() + fraction.len();
     if digits == 0 {
         return None;
     }
+    let Some(exponent) = exponent else {
+        // Its exponent exceeds the range of any nonzero decimal at the requested scale.
+        return whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|byte| byte == b'0')
+            .then_some(0);
+    };
 
     // The digits represent the value times 10^(fraction.len() - exponent).
     let shift = i128::from(exponent) + i128::from(dtype.scale()) - fraction.len() as i128;
