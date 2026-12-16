@@ -11,8 +11,8 @@
 //!
 //! | Table Feature    | Resulting Checkpoint Type                   | Description                                                                                                             |
 //! |------------------|---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
-//! | No v2Checkpoints | Single-file Classic-named V1                | Follows V1 specification without [`CheckpointMetadata`] action                                                          |
-//! | v2Checkpoints    | Classic-named V2 (with or without sidecars) | Follows V2 specification with [`CheckpointMetadata`] action while maintaining backward compatibility via classic naming |
+//! | No v2Checkpoints | Single-file Classic-named V1                | Follows V1 specification without `CheckpointMetadata` action                                                            |
+//! | v2Checkpoints    | Classic-named V2 (with or without sidecars) | Follows V2 specification with `CheckpointMetadata` action while maintaining backward compatibility via classic naming |
 //!
 //! For more information on the V1/V2 specifications, see the following protocol section:
 //! <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoint-specs>
@@ -99,9 +99,7 @@
 //! engine, and handling coexistence with legacy V1 checkpoints. If a compelling use case arises
 //! in the future, we can revisit this decision.
 //!
-//! [`CheckpointMetadata`]: crate::actions::CheckpointMetadata
 //! [`FileMeta`]: crate::FileMeta
-//! [`LastCheckpointHint`]: crate::last_checkpoint_hint::LastCheckpointHint
 //! [`Snapshot::checkpoint`]: crate::Snapshot::checkpoint
 //! [`Snapshot::create_checkpoint_writer`]: crate::Snapshot::create_checkpoint_writer
 use std::sync::{Arc, LazyLock, Mutex};
@@ -159,7 +157,7 @@ pub(crate) mod tests;
 /// Information about a freshly-written checkpoint. Pass it to
 /// [`CheckpointWriter::finalize`] to produce the `_last_checkpoint` hint file.
 ///
-/// Unlike [`LastCheckpointHint`], which is used on the read path and has many optional
+/// Unlike `LastCheckpointHint`, which is used on the read path and has many optional
 /// fields, this struct focuses on the write path and all fields are required. Note this
 /// is a kernel requirement; the Delta protocol itself marks some of these fields as
 /// optional in the `_last_checkpoint` hint. See the [Last Checkpoint File Schema] for
