@@ -13,6 +13,7 @@
 //! from the result, or reading the files, is a separate step.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use tracing::{debug, info};
 use url::Url;
@@ -511,9 +512,10 @@ pub fn discover_listed_frontier(
                         return Ok(());
                     }
                     // For any one part count, the fixed-width part names arrive in part order.
-                    let Some((last, _)) = parts.get_mut(&num_parts) else {
+                    let Entry::Occupied(mut group) = parts.entry(num_parts) else {
                         return Ok(());
                     };
+                    let (last, _) = group.get_mut();
                     if last.checked_add(1) != Some(part_num) {
                         return Ok(());
                     }
@@ -521,10 +523,7 @@ pub fn discover_listed_frontier(
                     if part_num < num_parts {
                         return Ok(());
                     }
-                    parts
-                        .remove(&num_parts)
-                        .expect("completed checkpoint group")
-                        .1
+                    group.remove().1
                 }
                 _ => return Ok(()),
             };
