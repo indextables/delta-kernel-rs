@@ -563,7 +563,9 @@ impl DeletionVectorDescriptor {
         Ok(Some(path))
     }
 
-    /// Read a dv in stored form into a [`RoaringTreemap`]
+    /// Reads a deletion vector into a [`RoaringTreemap`] and checks its cardinality.
+    ///
+    /// A stored descriptor with zero cardinality requires no file read.
     // A few notes:
     //  - dvs write integers in BOTH big and little endian format. The magic and dv itself are
     //  little, while the version, size, and checksum are big
@@ -586,9 +588,9 @@ impl DeletionVectorDescriptor {
                 )?;
                 match magic {
                     ROARING_BITMAP_PORTABLE_MAGIC => {
-                        RoaringTreemap::deserialize_from(&byte_slice[4..]).map_err(|err| {
-                            Error::Kernel(KernelError::DeletionVector(err.to_string()))
-                        })
+                        let bitmap = RoaringTreemap::deserialize_from(&byte_slice[4..])
+                            .map_err(|err| KernelError::DeletionVector(err.to_string()))?;
+                        self.check_cardinality(bitmap, parent)
                     }
                     ROARING_BITMAP_NATIVE_MAGIC => {
                         Err(Error::Kernel(KernelError::deletion_vector(
@@ -601,6 +603,11 @@ impl DeletionVectorDescriptor {
                 }
             }
             Some(path) => {
+                if self.cardinality == 0 {
+                    self.blob_offset(&path)?;
+                    self.blob_size(&path)?;
+                    return Ok(RoaringTreemap::new());
+                }
                 let dv_data = storage.read_small_file((path.clone(), None))?;
                 let offset = self.blob_offset(&path)?;
                 self.validate_file_header(&dv_data, offset, &path)?;
@@ -621,13 +628,14 @@ impl DeletionVectorDescriptor {
     /// bitmap, and its checksum. An absent `offset` is 0, as the protocol says. The reference is
     /// first passed to [`StorageHandler::check_reference`]. The blob's framing (size, magic and
     /// CRC-32) is checked, and the bitmap's structure is validated before it is decoded, so a
-    /// malformed vector is refused before the decoder sizes a buffer from it. An inline vector
-    /// makes no request.
+    /// malformed vector is refused before the decoder sizes a buffer from it. A stored vector
+    /// with zero cardinality returns after the reference and descriptor checks. Inline vectors
+    /// and stored vectors with zero cardinality make no read request.
     ///
     /// # Errors
     ///
-    /// Returns an error for a malformed vector, a size or checksum mismatch, a refused reference,
-    /// or a failed read.
+    /// Returns an error for a malformed vector, a size, checksum, or cardinality mismatch,
+    /// a refused reference, or a failed read.
     ///
     /// [`StorageHandler::check_reference`]: crate::StorageHandler::check_reference
     pub fn read_blob(&self, engine: &dyn Engine, parent: &Url) -> Result<RoaringTreemap> {
@@ -635,8 +643,10 @@ impl DeletionVectorDescriptor {
             return self.read(engine.storage_handler(), parent);
         };
         let offset = self.blob_offset(&path)? as u64;
-        let size = u64::try_from(self.size_in_bytes)
-            .map_err(|_| KernelError::DeletionVector(format!("negative sizeInBytes for {path}")))?;
+        let size = u64::from(self.blob_size(&path)?);
+        if self.cardinality == 0 {
+            return Ok(RoaringTreemap::new());
+        }
         let range = offset..offset + 4 + size + 4;
         let mut reads = engine
             .storage_handler()
@@ -657,6 +667,12 @@ impl DeletionVectorDescriptor {
         })
     }
 
+    fn blob_size(&self, path: &Url) -> KernelResult<u32> {
+        self.size_in_bytes
+            .try_into()
+            .map_err(|_| KernelError::DeletionVector(format!("negative sizeInBytes for {path}")))
+    }
+
     /// Decodes a blob that starts at its size field.
     ///
     /// ```text
@@ -671,12 +687,13 @@ impl DeletionVectorDescriptor {
     /// +---------------+-----------------+
     /// ```
     fn decode_blob(&self, blob: &[u8], path: &Url) -> Result<RoaringTreemap> {
-        let size_in_bytes: u32 =
-            self.size_in_bytes
-                .try_into()
-                .or(Err(KernelError::DeletionVector(format!(
-                    "size_in_bytes doesn't fit in usize for {path}"
-                ))))?;
+        let size_in_bytes = self.blob_size(path)?;
+        require!(
+            size_in_bytes >= 4,
+            Error::Kernel(KernelError::DeletionVector(format!(
+                "sizeInBytes {size_in_bytes} for {path} cannot contain the DV magic"
+            )))
+        );
         let crc_start = 4 + size_in_bytes as usize;
         require!(
             blob.len() >= 8,
@@ -724,30 +741,31 @@ impl DeletionVectorDescriptor {
             )))
         );
         let bitmap = &blob[8..crc_start];
-        validate_portable_treemap(bitmap)?;
-        Ok(RoaringTreemap::deserialize_from(bitmap).map_err(|err| {
+        validate_portable_treemap(bitmap)
+            .map_err(|err| KernelError::DeletionVector(format!("{path}: {err}")))?;
+        let bitmap = RoaringTreemap::deserialize_from(bitmap).map_err(|err| {
             KernelError::DeletionVector(format!(
                 "Failed to deserialize deletion vector for {path}: {err}"
             ))
-        })?)
+        })?;
+        self.check_cardinality(bitmap, path)
     }
 
-    /// Materialize the row indexes of the deletion vector as a `Vec<u64>` in which each element
-    /// represents a row index that is deleted from the table.
-    ///
-    /// The decoded vector must hold exactly the descriptor's `cardinality` rows; this is checked
-    /// before the rows are collected.
-    pub fn row_indexes(&self, storage: Arc<dyn StorageHandler>, parent: &Url) -> Result<Vec<u64>> {
-        let treemap = self.read(storage, parent)?;
+    fn check_cardinality(&self, bitmap: RoaringTreemap, location: &Url) -> Result<RoaringTreemap> {
+        let decoded_cardinality = bitmap.len();
         require!(
-            u64::try_from(self.cardinality).is_ok_and(|cardinality| cardinality == treemap.len()),
+            u64::try_from(self.cardinality) == Ok(decoded_cardinality),
             Error::Kernel(KernelError::DeletionVector(format!(
-                "deletion vector holds {} rows but its descriptor records cardinality {}",
-                treemap.len(),
+                "deletion vector at {location} holds {decoded_cardinality} rows but its descriptor records cardinality {}",
                 self.cardinality
             )))
         );
-        Ok(treemap.into_iter().collect())
+        Ok(bitmap)
+    }
+
+    /// Materializes the deleted row indexes after checking the deletion vector's cardinality.
+    pub fn row_indexes(&self, storage: Arc<dyn StorageHandler>, parent: &Url) -> Result<Vec<u64>> {
+        Ok(self.read(storage, parent)?.into_iter().collect())
     }
 
     /// Checks the deletion vector file's header, when the read holds it and the blob starts after
@@ -2315,6 +2333,86 @@ mod blob_tests {
     }
 
     #[test]
+    fn empty_stored_vector_returns_without_a_read() {
+        let descriptor = DeletionVectorDescriptor {
+            size_in_bytes: 12,
+            cardinality: 0,
+            ..descriptor(Some(1))
+        };
+        let bytes = [
+            0x01, 0x00, 0x00, 0x00, 0x0c, 0xd1, 0xd3, 0x39, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xbf, 0x18, 0x48, 0x0c,
+        ];
+        let (_dir, parent) = write(&descriptor, &bytes);
+        let (engine, ranges) = recording_engine();
+        assert!(
+            descriptor
+                .read(engine.storage_handler(), &parent)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(descriptor.read_blob(&engine, &parent).unwrap().is_empty());
+        assert!(ranges.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bitmap_readers_reject_a_cardinality_mismatch() {
+        let descriptor = DeletionVectorDescriptor {
+            size_in_bytes: 34,
+            cardinality: 2,
+            ..descriptor(Some(1))
+        };
+        let bytes = [
+            0x01, 0x00, 0x00, 0x00, 0x22, 0xd1, 0xd3, 0x39, 0x64, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x30, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf7, 0xa6, 0xb4,
+            0xb5,
+        ];
+        let (_dir, parent) = write(&descriptor, &bytes);
+        let (engine, _) = recording_engine();
+        for result in [
+            descriptor.read(engine.storage_handler(), &parent),
+            descriptor.read_blob(&engine, &parent),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("cardinality 2"), "{error}");
+        }
+    }
+
+    #[rstest]
+    #[case::matching(1, true)]
+    #[case::mismatched(2, false)]
+    fn inline_bitmap_readers_check_cardinality(#[case] cardinality: i64, #[case] valid: bool) {
+        let mut payload = ROARING_BITMAP_PORTABLE_MAGIC.to_le_bytes().to_vec();
+        RoaringTreemap::from_iter([0])
+            .serialize_into(&mut payload)
+            .unwrap();
+        let size_in_bytes = payload.len() as i32;
+        assert_eq!(size_in_bytes, 34);
+        payload.extend([0; 2]);
+        let descriptor = DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::Inline,
+            path_or_inline_dv: z85::encode(&payload),
+            offset: None,
+            size_in_bytes,
+            cardinality,
+        };
+        let parent = Url::parse("memory:///table/").unwrap();
+        let (engine, ranges) = recording_engine();
+        for result in [
+            descriptor.read(engine.storage_handler(), &parent),
+            descriptor.read_blob(&engine, &parent),
+        ] {
+            if valid {
+                assert_eq!(result.unwrap(), RoaringTreemap::from_iter([0]));
+            } else {
+                assert!(result.unwrap_err().to_string().contains("cardinality 2"));
+            }
+        }
+        assert!(ranges.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn row_indexes_checks_cardinality() {
         let descriptor = DeletionVectorDescriptor {
             cardinality: 3,
@@ -2326,9 +2424,12 @@ mod blob_tests {
         assert!(error.to_string().contains("cardinality 3"), "{error}");
     }
 
-    #[test]
-    fn read_blob_checks_the_reference_first() {
-        let descriptor = descriptor(None);
+    #[rstest]
+    fn read_blob_checks_the_reference_first(#[values(0, 2)] cardinality: i64) {
+        let descriptor = DeletionVectorDescriptor {
+            cardinality,
+            ..descriptor(None)
+        };
         let (_dir, parent) = write(&descriptor, &fixture_blob());
         let (engine, ranges) = recording_engine();
         struct Refuse(Arc<dyn StorageHandler>);
