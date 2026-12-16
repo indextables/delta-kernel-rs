@@ -224,8 +224,7 @@ pub struct CreateTable;
 ///
 /// The type parameter `STATE` controls which table operations are available:
 /// - [`UpdateTable`] (default): Full API for modifying existing tables.
-/// - [`CreateTable`]: Restricted API for table creation (see
-///   [`CreateTableTransaction`](create_table::CreateTableTransaction)).
+/// - [`CreateTable`]: Restricted API for table creation (see `CreateTableTransaction`).
 ///
 /// The independent type parameter `MODE` selects the [`ExecutionMode`], which provides an
 /// abstraction over 1) how staged changes are represented and 2) how to inspect the changes. The
@@ -474,7 +473,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self
     }
 
-    /// Adds a [`SetTransaction`] action for `app_id` and `version`. Returns the updated
+    /// Adds a `SetTransaction` action for `app_id` and `version`. Returns the updated
     /// transaction.
     ///
     /// The action's `lastUpdated` uses this transaction's commit timestamp. Each application id may
