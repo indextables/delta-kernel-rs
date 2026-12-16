@@ -10,6 +10,7 @@
 //! Every file path is passed to
 //! [`StorageHandler::check_reference`](crate::StorageHandler::check_reference) as it is read.
 
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use url::Url;
@@ -18,17 +19,21 @@ use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::visitors::visit_deletion_vector_at;
 use crate::actions::{
     ADD_NAME, Add, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME, Metadata, PROTOCOL_NAME,
-    Protocol, REMOVE_NAME, Remove, SIDECAR_NAME, Sidecar,
+    Protocol, REMOVE_NAME, Remove, SIDECAR_NAME, STATS_PARSED, Sidecar,
 };
 use crate::engine_data::{GetData, MapItem, RowVisitor, TypedGetData as _};
+use crate::expressions::{Expression, UnaryExpressionOp, col};
 use crate::log_file::{LogFile, LogFileKind};
 use crate::schema::{
-    ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType, ToSchema as _,
+    ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, SchemaStructPatchBuilder, StructField,
+    StructType, ToSchema as _,
 };
+use crate::struct_patch::ProjectionStructPatchBuilder;
+use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{
-    Engine, EngineData, KernelError, KernelResult, KernelResultIterator, ReferenceKind, TableRoot,
-    Version,
+    Engine, EngineData, ExpressionEvaluator, KernelError, KernelResult, KernelResultIterator,
+    ReferenceKind, TableRoot, Version,
 };
 
 #[cfg(test)]
@@ -170,7 +175,7 @@ pub struct FileActionRef<'a> {
     pub data_change: bool,
     /// The partition values, or `None` for a `remove` that recorded none.
     pub partition_values: Option<PartitionValues<'a>>,
-    /// The raw `stats` text, when selected and recorded.
+    /// The selected `stats` text, including JSON synthesized from checkpoint statistics.
     pub stats: Option<&'a str>,
     /// The `clusteringProvider` of an `add`, if recorded.
     pub clustering_provider: Option<&'a str>,
@@ -227,6 +232,7 @@ pub struct FileActionBatch {
     rows: Vec<(usize, Url)>,
     version: Version,
     stats: bool,
+    deletion_timestamps: bool,
     nulls: MapNulls,
 }
 
@@ -244,7 +250,24 @@ impl FileActionBatch {
     /// Calls `f` with each file action, in batch order.
     pub fn for_each(
         &self,
-        f: impl FnMut(FileActionRef<'_>) -> KernelResult<()>,
+        mut f: impl FnMut(FileActionRef<'_>) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        self.visit(false, |action, _| f(action))
+    }
+
+    /// Calls `f` with each action and its `remove.deletionTimestamp`, when recorded and selected
+    /// with [`LogFileActionReader::with_checkpoint_tombstones`].
+    pub fn for_each_with_deletion_timestamp(
+        &self,
+        f: impl FnMut(FileActionRef<'_>, Option<i64>) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        self.visit(self.deletion_timestamps, f)
+    }
+
+    fn visit(
+        &self,
+        deletion_timestamps: bool,
+        f: impl FnMut(FileActionRef<'_>, Option<i64>) -> KernelResult<()>,
     ) -> KernelResult<()> {
         let Some(data) = &self.data else {
             return Ok(());
@@ -252,17 +275,19 @@ impl FileActionBatch {
         let mut visitor = FileActionRowVisitor {
             batch: self,
             next: 0,
+            leaves: leaves_for(self.stats, deletion_timestamps),
             f,
         };
         visitor.visit_rows_of(data.as_ref())
     }
 
-    fn empty(version: Version, selection: &ActionSelection) -> Self {
+    fn empty(version: Version, selection: &ActionSelection, deletion_timestamps: bool) -> Self {
         Self {
             data: None,
             rows: vec![],
             version,
             stats: selection.stats,
+            deletion_timestamps,
             nulls: selection.partition_map,
         }
     }
@@ -272,6 +297,8 @@ impl FileActionBatch {
 pub struct LogFileActionReader {
     root: TableRoot,
     selection: ActionSelection,
+    checkpoint_stats_schema: Option<SchemaRef>,
+    checkpoint_tombstones: bool,
 }
 
 impl LogFileActionReader {
@@ -280,13 +307,35 @@ impl LogFileActionReader {
         Self {
             root: root.clone(),
             selection,
+            checkpoint_stats_schema: None,
+            checkpoint_tombstones: false,
         }
+    }
+
+    /// Includes removes from checkpoints and sidecars, regardless of retention age, and projects
+    /// their deletion timestamps for [`FileActionBatch::for_each_with_deletion_timestamp`].
+    pub fn with_checkpoint_tombstones(mut self) -> Self {
+        self.checkpoint_tombstones = true;
+        self
+    }
+
+    /// Supplies the physical schema of the requested `add.stats_parsed` fields.
+    ///
+    /// When [`ActionSelection::stats`] is enabled, Parquet checkpoints and sidecars use those
+    /// fields to synthesize JSON for adds without raw statistics. Supply a schema compatible
+    /// with the file's physical statistics. Variant bounds are omitted from synthesized JSON.
+    pub fn with_checkpoint_stats_schema(mut self, schema: SchemaRef) -> Self {
+        self.checkpoint_stats_schema = JsonStatsSchema
+            .transform_struct(&schema)
+            .map(|schema| Arc::new(schema.into_owned()));
+        self
     }
 
     /// Reads `file`, a commit, checkpoint part, V2 checkpoint, or sidecar.
     ///
     /// A commit is read whole before its first batch is returned, so its [`CommitFacts`] are
-    /// complete. Remove actions in a checkpoint or sidecar are tombstones and are not reported.
+    /// complete. A checkpoint report can include its sidecar references. Use a separate read for
+    /// each sidecar's actions.
     ///
     /// # Errors
     ///
@@ -299,13 +348,14 @@ impl LogFileActionReader {
             file.kind() != LogFileKind::Crc,
             KernelError::unsupported("a checksum file holds no actions")
         );
-        let schema = self.read_schema(file);
+        let (schema, stats_projection) = self.read_projection(engine, file)?;
         let batches = read_batches(engine, file, schema).map_err(|e| not_found(e, file))?;
         let context = Arc::new(ReadContext {
             root: self.root.clone(),
             selection: self.selection.clone(),
             version: file.version(),
-            tombstones: !is_commit,
+            skip_removes: !is_commit && !self.checkpoint_tombstones,
+            deletion_timestamps: !is_commit && self.checkpoint_tombstones,
             sidecars: self.selection.sidecars == SidecarSelection::IfPresent
                 && matches!(
                     file.kind(),
@@ -318,6 +368,10 @@ impl LogFileActionReader {
             let file = file.clone();
             let batches = batches.map(move |batch| {
                 let batch = batch.map_err(|e| not_found(e, &file))?;
+                let batch = match &stats_projection {
+                    Some(evaluator) => evaluator.evaluate(batch.as_ref())?,
+                    None => batch,
+                };
                 context.process(engine_storage.as_ref(), batch)
             });
             return Ok(LogFileRead {
@@ -349,13 +403,51 @@ impl LogFileActionReader {
         })
     }
 
+    fn read_projection(
+        &self,
+        engine: &dyn Engine,
+        file: &LogFile,
+    ) -> KernelResult<(SchemaRef, Option<Arc<dyn ExpressionEvaluator>>)> {
+        let schema = self.read_schema(file);
+        let Some(stats_schema) = self.checkpoint_stats_schema.as_ref().filter(|_| {
+            self.selection.file_actions
+                && self.selection.stats
+                && !file.location().path().ends_with(".json")
+        }) else {
+            return Ok((schema, None));
+        };
+        let field = StructField::nullable(STATS_PARSED, stats_schema.as_ref().clone());
+        let read_schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .append_at([ADD_NAME], field)
+                .build(&schema)?,
+        );
+        let json = Expression::coalesce([
+            col!("add.stats"),
+            Expression::unary(UnaryExpressionOp::TO_JSON, col!("add.stats_parsed")),
+        ]);
+        let (output_schema, expression) = ProjectionStructPatchBuilder::new(&read_schema)
+            .replace_expr_at([ADD_NAME], "stats", json)
+            .drop_at([ADD_NAME], STATS_PARSED)
+            .build()?;
+        let evaluator = engine.evaluation_handler().new_expression_evaluator(
+            read_schema.clone(),
+            expression,
+            output_schema.into(),
+        )?;
+        Ok((read_schema, Some(evaluator)))
+    }
+
     fn read_schema(&self, file: &LogFile) -> SchemaRef {
         let is_commit = file.kind() == LogFileKind::Commit;
         let mut fields = Vec::new();
         if self.selection.file_actions || is_commit {
             let stats = self.selection.stats;
             fields.push(StructField::nullable(ADD_NAME, add_schema(stats)));
-            fields.push(StructField::nullable(REMOVE_NAME, remove_schema(stats)));
+            fields.push(StructField::nullable(
+                REMOVE_NAME,
+                remove_schema(stats, !is_commit && self.checkpoint_tombstones),
+            ));
         }
         if self.selection.protocol_metadata || is_commit {
             fields.push(StructField::nullable(PROTOCOL_NAME, Protocol::to_schema()));
@@ -371,6 +463,17 @@ impl LogFileActionReader {
             fields.push(StructField::nullable(SIDECAR_NAME, Sidecar::to_schema()));
         }
         Arc::new(StructType::new_unchecked(fields))
+    }
+}
+
+/// Generic JSON conversion cannot encode a Variant bound as its Delta Z85 string.
+struct JsonStatsSchema;
+
+impl<'a> SchemaTransform<'a> for JsonStatsSchema {
+    transform_output_type!(|'a, T| Option<Cow<'a, T>>);
+
+    fn transform_variant(&mut self, _: &'a StructType) -> Option<Cow<'a, StructType>> {
+        None
     }
 }
 
@@ -413,7 +516,8 @@ struct ReadContext {
     log_root: Url,
     selection: ActionSelection,
     version: Version,
-    tombstones: bool,
+    skip_removes: bool,
+    deletion_timestamps: bool,
     sidecars: bool,
 }
 
@@ -423,12 +527,13 @@ impl ReadContext {
         storage: &dyn crate::StorageHandler,
         batch: Box<dyn EngineData>,
     ) -> KernelResult<LogFileActions> {
-        let mut file_actions = FileActionBatch::empty(self.version, &self.selection);
+        let mut file_actions =
+            FileActionBatch::empty(self.version, &self.selection, self.deletion_timestamps);
         if self.selection.file_actions {
             let mut rows = ValidatingVisitor {
                 root: self.root.as_url(),
                 storage,
-                skip_removes: self.tombstones,
+                skip_removes: self.skip_removes,
                 rows: vec![],
             };
             rows.visit_rows_of(batch.as_ref())?;
@@ -486,8 +591,18 @@ fn add_schema(stats: bool) -> StructType {
     project(&Add::to_schema(), ADD_FIELDS, stats)
 }
 
-fn remove_schema(stats: bool) -> StructType {
-    project(&Remove::to_schema(), REMOVE_FIELDS, stats)
+fn remove_schema(stats: bool, deletion_timestamps: bool) -> StructType {
+    let fields = project(&Remove::to_schema(), REMOVE_FIELDS, stats);
+    if deletion_timestamps {
+        StructType::new_unchecked(
+            fields
+                .fields()
+                .cloned()
+                .chain([StructField::nullable("deletionTimestamp", DataType::LONG)]),
+        )
+    } else {
+        fields
+    }
 }
 
 const ADD_FIELDS: &[&str] = &[
@@ -524,12 +639,13 @@ fn project(schema: &StructType, names: &[&str], stats: bool) -> StructType {
 /// The leaves of the file-action read schema, in getter order, and the index of each named leaf.
 struct FileActionLeaves {
     leaves: ColumnNamesAndTypes,
+    deletion_timestamp: Option<usize>,
 }
 
 impl FileActionLeaves {
-    fn new(stats: bool) -> Self {
+    fn new(stats: bool, deletion_timestamps: bool) -> Self {
         let add = add_schema(stats).leaves(ADD_NAME);
-        let remove = remove_schema(stats).leaves(REMOVE_NAME);
+        let remove = remove_schema(stats, deletion_timestamps).leaves(REMOVE_NAME);
         let (add_names, add_types) = add.as_ref();
         let (remove_names, remove_types) = remove.as_ref();
         let names = add_names
@@ -542,9 +658,14 @@ impl FileActionLeaves {
             .chain(remove_types)
             .cloned()
             .collect::<Vec<_>>();
-        Self {
+        let mut result = Self {
             leaves: (names, types).into(),
+            deletion_timestamp: None,
+        };
+        if deletion_timestamps {
+            result.deletion_timestamp = result.index(&[REMOVE_NAME, "deletionTimestamp"]);
         }
+        result
     }
 
     fn index(&self, path: &[&str]) -> Option<usize> {
@@ -554,9 +675,13 @@ impl FileActionLeaves {
 }
 
 static LEAVES_WITH_STATS: LazyLock<FileActionLeaves> =
-    LazyLock::new(|| FileActionLeaves::new(true));
+    LazyLock::new(|| FileActionLeaves::new(true, false));
 static LEAVES_WITHOUT_STATS: LazyLock<FileActionLeaves> =
-    LazyLock::new(|| FileActionLeaves::new(false));
+    LazyLock::new(|| FileActionLeaves::new(false, false));
+static LEAVES_WITH_STATS_AND_TIMESTAMPS: LazyLock<FileActionLeaves> =
+    LazyLock::new(|| FileActionLeaves::new(true, true));
+static LEAVES_WITH_TIMESTAMPS: LazyLock<FileActionLeaves> =
+    LazyLock::new(|| FileActionLeaves::new(false, true));
 
 /// Getter indices of one action's fields.
 #[derive(Clone, Copy)]
@@ -602,11 +727,12 @@ fn indices(leaves: &FileActionLeaves) -> KernelResult<Indices> {
     })
 }
 
-fn leaves_for(stats: bool) -> &'static FileActionLeaves {
-    if stats {
-        &LEAVES_WITH_STATS
-    } else {
-        &LEAVES_WITHOUT_STATS
+fn leaves_for(stats: bool, deletion_timestamps: bool) -> &'static FileActionLeaves {
+    match (stats, deletion_timestamps) {
+        (true, true) => &LEAVES_WITH_STATS_AND_TIMESTAMPS,
+        (true, false) => &LEAVES_WITH_STATS,
+        (false, true) => &LEAVES_WITH_TIMESTAMPS,
+        (false, false) => &LEAVES_WITHOUT_STATS,
     }
 }
 
@@ -666,17 +792,21 @@ impl RowVisitor for ValidatingVisitor<'_> {
 struct FileActionRowVisitor<'b, F> {
     batch: &'b FileActionBatch,
     next: usize,
+    leaves: &'static FileActionLeaves,
     f: F,
 }
 
-impl<F: FnMut(FileActionRef<'_>) -> KernelResult<()>> RowVisitor for FileActionRowVisitor<'_, F> {
+impl<F: FnMut(FileActionRef<'_>, Option<i64>) -> KernelResult<()>> RowVisitor
+    for FileActionRowVisitor<'_, F>
+{
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        leaves_for(self.batch.stats).leaves.as_ref()
+        self.leaves.leaves.as_ref()
     }
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         let batch = self.batch;
-        let ix = indices(leaves_for(batch.stats))?;
+        let ix = indices(self.leaves)?;
+        let deletion_timestamp = self.leaves.deletion_timestamp;
         for (row, location) in &batch.rows[self.next..] {
             let row = *row;
             if row >= row_count {
@@ -722,7 +852,14 @@ impl<F: FnMut(FileActionRef<'_>) -> KernelResult<()>> RowVisitor for FileActionR
                     _ => None,
                 },
             };
-            (self.f)(action)?;
+            let timestamp = if let Some(i) = deletion_timestamp
+                && kind == FileActionKind::Remove
+            {
+                getters[i].get_long(row, "remove.deletionTimestamp")?
+            } else {
+                None
+            };
+            (self.f)(action, timestamp)?;
         }
         Ok(())
     }

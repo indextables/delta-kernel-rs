@@ -2,9 +2,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::sync::Arc;
+use std::io::Write as _;
+use std::sync::{Arc, LazyLock};
 
-use chrono::Utc;
+use chrono::{DateTime, Datelike as _, Utc};
 use itertools::Itertools;
 use tracing::warn;
 
@@ -13,8 +14,8 @@ use crate::arrow::array::types::*;
 use crate::arrow::array::{
     self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BooleanArray, Datum,
     LargeStringBuilder, ListArray, MapArray, MutableArrayData, NullBufferBuilder, RecordBatch,
-    StringArray, StringArrayType, StringViewBuilder, StructArray, UInt32Array, make_array,
-    new_null_array,
+    StringArray, StringArrayType, StringViewBuilder, StructArray, TimestampMicrosecondArray,
+    UInt32Array, make_array, new_null_array,
 };
 use crate::arrow::buffer::{NullBuffer, OffsetBuffer};
 use crate::arrow::compute::kernels::cast_utils::{Parser, string_to_datetime};
@@ -28,12 +29,12 @@ use crate::arrow::compute::{
     is_not_null, is_null, not, or_kleene, take,
 };
 use crate::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, IntervalUnit,
-    Schema as ArrowSchema, TimeUnit,
+    DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
+    Fields as ArrowFields, IntervalUnit, Schema as ArrowSchema, TimeUnit,
 };
 use crate::arrow::error::ArrowError;
-use crate::arrow::json::StructMode;
-use crate::arrow::json::writer::{EncoderOptions, make_encoder};
+use crate::arrow::json::writer::{NullableEncoder, make_encoder};
+use crate::arrow::json::{Encoder, EncoderFactory, EncoderOptions, StructMode};
 use crate::delta_kernel_derive::internal_api;
 use crate::engine::arrow_conversion::{
     LIST_ARRAY_ROOT, MAP_KEY_DEFAULT, MAP_ROOT_DEFAULT, MAP_VALUE_DEFAULT, TryFromKernel,
@@ -1257,6 +1258,82 @@ const STATS_TIMESTAMP_MICROS_FORMATS: TimestampFormats = TimestampFormats {
     tz: "%Y-%m-%dT%H:%M:%S%.6fZ",
 };
 
+fn timestamp_encoder_options(formats: TimestampFormats) -> EncoderOptions {
+    EncoderOptions::default()
+        .with_struct_mode(StructMode::ObjectOnly)
+        .with_timestamp_format(formats.ntz.to_string())
+        .with_timestamp_tz_format(formats.tz.to_string())
+}
+
+#[derive(Debug)]
+struct ExtendedTimestampEncoderFactory;
+
+impl EncoderFactory for ExtendedTimestampEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a ArrowFieldRef,
+        array: &'a dyn Array,
+        options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        let ArrowDataType::Timestamp(TimeUnit::Microsecond, timezone) = array.data_type() else {
+            return Ok(None);
+        };
+        static MILLIS: LazyLock<EncoderOptions> =
+            LazyLock::new(|| timestamp_encoder_options(STATS_TIMESTAMP_MILLIS_FORMATS));
+        static MICROS: LazyLock<EncoderOptions> =
+            LazyLock::new(|| timestamp_encoder_options(STATS_TIMESTAMP_MICROS_FORMATS));
+        let full_precision = options.timestamp_format() == Some(STATS_TIMESTAMP_MICROS_FORMATS.ntz);
+        let default_options = if full_precision { &*MICROS } else { &*MILLIS };
+        let standard = make_encoder(field, array, default_options)?;
+        let values = array.as_primitive::<TimestampMicrosecondType>();
+        let encoder = ExtendedTimestampEncoder {
+            values,
+            standard,
+            full_precision,
+            utc: timezone.is_some(),
+        };
+        Ok(Some(NullableEncoder::new(
+            Box::new(encoder),
+            values.nulls().cloned(),
+        )))
+    }
+}
+
+/// Uses Arrow's formatter within chrono's calendar range and shifts extended years by whole
+/// Gregorian cycles to format the remainder of the signed Delta timestamp range.
+struct ExtendedTimestampEncoder<'a> {
+    values: &'a TimestampMicrosecondArray,
+    standard: NullableEncoder<'a>,
+    full_precision: bool,
+    utc: bool,
+}
+
+impl Encoder for ExtendedTimestampEncoder<'_> {
+    fn encode(&mut self, row: usize, out: &mut Vec<u8>) {
+        const MIN_MICROS: i64 = DateTime::<Utc>::MIN_UTC.timestamp_micros();
+        const MAX_MICROS: i64 = DateTime::<Utc>::MAX_UTC.timestamp_micros();
+        let micros = self.values.value(row);
+        if (MIN_MICROS..=MAX_MICROS).contains(&micros) {
+            self.standard.encode(row, out);
+            return;
+        }
+
+        const MICROS_PER_CYCLE: i64 = 146_097 * 86_400_000_000;
+        let cycles = micros.div_euclid(MICROS_PER_CYCLE);
+        let date = DateTime::from_timestamp_micros(micros.rem_euclid(MICROS_PER_CYCLE))
+            .expect("a date within 400 years of the epoch fits chrono's calendar");
+        let year = i64::from(date.year()) + 400 * cycles;
+        let format = if self.full_precision {
+            "-%m-%dT%H:%M:%S%.6f"
+        } else {
+            "-%m-%dT%H:%M:%S%.3f"
+        };
+        let suffix = if self.utc { "Z" } else { "" };
+        write!(out, "\"{year:+}{}{suffix}\"", date.format(format))
+            .expect("writing JSON to a byte vector is infallible");
+    }
+}
+
 /// Converts a StructArray to JSON-encoded strings, as [`UnaryExpressionOp::TO_JSON`] does.
 #[internal_api]
 pub(crate) fn to_json(input: &dyn Datum) -> KernelResult<ArrayRef, ArrowError> {
@@ -1288,10 +1365,10 @@ fn to_json_with_timestamp_formats(
                 struct_array.fields().iter().cloned().collect_vec(),
                 true,
             ));
-            let options = EncoderOptions::default()
-                .with_struct_mode(StructMode::ObjectOnly)
-                .with_timestamp_format(timestamp_formats.ntz.to_string())
-                .with_timestamp_tz_format(timestamp_formats.tz.to_string());
+            static FACTORY: LazyLock<Arc<dyn EncoderFactory>> =
+                LazyLock::new(|| Arc::new(ExtendedTimestampEncoderFactory));
+            let options =
+                timestamp_encoder_options(timestamp_formats).with_encoder_factory(FACTORY.clone());
             let mut encoder = make_encoder(&field, struct_array, &options)?;
 
             // Pre-allocate the various buffers
@@ -3050,6 +3127,16 @@ mod tests {
         1_783_007_755_000_000,
         "2026-07-02T15:55:55.000",
         "2026-07-02T15:55:55.000000"
+    )]
+    #[case::positive_extended_year(
+        i64::MAX,
+        "+294247-01-10T04:00:54.775",
+        "+294247-01-10T04:00:54.775807"
+    )]
+    #[case::negative_extended_year(
+        i64::MIN,
+        "-290308-12-21T19:59:05.224",
+        "-290308-12-21T19:59:05.224192"
     )]
     fn test_to_json_timestamp_precision(
         #[case] micros: i64,

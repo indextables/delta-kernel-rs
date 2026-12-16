@@ -5,12 +5,20 @@ use rstest::rstest;
 use url::Url;
 
 use super::*;
+use crate::actions::STATS_PARSED;
+use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::sync::SyncEngine;
+use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path as ObjectPath;
 use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
+use crate::parquet::arrow::ArrowWriter;
+use crate::schema::schema_ref;
 use crate::unit_test_utils::resolve_test_table_path;
-use crate::{FileMeta, LogFile};
+use crate::{
+    FileDataReadResultIterator, FileMeta, FileSize, LogFile, ParquetFooter, ParquetHandler,
+    PredicateRef,
+};
 
 fn fixture(table_name: &str) -> (TableRoot, Option<tempfile::TempDir>) {
     let (path, tempdir) = resolve_test_table_path(table_name).unwrap();
@@ -38,6 +46,7 @@ struct Owned {
     data_change: bool,
     partition_values: Option<Vec<(String, Option<String>)>>,
     stats: Option<String>,
+    deletion_timestamp: Option<i64>,
 }
 
 fn collect(read: LogFileRead) -> (Vec<Owned>, Vec<VersionFacts>, Vec<LogFile>) {
@@ -46,7 +55,7 @@ fn collect(read: LogFileRead) -> (Vec<Owned>, Vec<VersionFacts>, Vec<LogFile>) {
         let batch = batch.unwrap();
         batch
             .file_actions
-            .for_each(|a| {
+            .for_each_with_deletion_timestamp(|a, deletion_timestamp| {
                 actions.push(Owned {
                     kind: a.kind,
                     version: a.version,
@@ -61,6 +70,7 @@ fn collect(read: LogFileRead) -> (Vec<Owned>, Vec<VersionFacts>, Vec<LogFile>) {
                             .collect()
                     }),
                     stats: a.stats.map(str::to_string),
+                    deletion_timestamp,
                 });
                 Ok(())
             })
@@ -420,4 +430,153 @@ fn missing_file_taken_by_name_is_reported_as_such() {
         "{:?}",
         read.err()
     );
+}
+
+struct CheckpointProjection(Arc<dyn ParquetHandler>);
+
+impl ParquetHandler for CheckpointProjection {
+    fn read_parquet_files(
+        &self,
+        files: &[FileMeta],
+        schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        for section in ["minValues", "maxValues"] {
+            assert!(schema.contains_col(["add", STATS_PARSED, section, "x"]));
+            assert!(!schema.contains_col(["add", STATS_PARSED, section, "v"]));
+        }
+        assert!(schema.contains_col(["add", STATS_PARSED, "numRecords"]));
+        assert!(schema.contains_col(["add", STATS_PARSED, "nullCount", "x"]));
+        self.0.read_parquet_files(files, schema, predicate)
+    }
+
+    fn read_parquet_footer(&self, _file: &FileMeta) -> KernelResult<ParquetFooter> {
+        panic!("checkpoint projection must use the supplied schema");
+    }
+
+    fn write_parquet_file(
+        &self,
+        _location: Url,
+        _data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
+    ) -> KernelResult<FileSize> {
+        panic!("the action reader never writes");
+    }
+}
+
+#[rstest]
+#[case::structured_only(false)]
+#[case::mixed_sidecar(true)]
+fn reports_selected_tombstones_and_structured_checkpoint_stats(#[case] sidecar: bool) {
+    // GIVEN: A checkpoint or sidecar with a live file, a tombstone, and typed stats.
+    let dir = tempfile::tempdir().unwrap();
+    let root = TableRoot::caller_validated(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let log_dir = root.log_root().unwrap().to_file_path().unwrap();
+    std::fs::create_dir(&log_dir).unwrap();
+    let name = if sidecar {
+        std::fs::create_dir(log_dir.join("_sidecars")).unwrap();
+        "_sidecars/a.parquet"
+    } else {
+        "00000000000000000002.checkpoint.parquet"
+    };
+    let stats = schema_ref! {
+        nullable "numRecords": LONG,
+        nullable "minValues": { nullable "x": LONG },
+        nullable "maxValues": { nullable "x": LONG },
+        nullable "nullCount": { nullable "x": LONG },
+    };
+    let add = StructType::new_unchecked(
+        add_schema(sidecar)
+            .fields()
+            .cloned()
+            .chain([StructField::nullable(STATS_PARSED, stats.as_ref().clone())]),
+    );
+    let stats_with_variant_bounds = schema_ref! {
+        nullable "numRecords": LONG,
+        nullable "minValues": {
+            nullable "x": LONG,
+            nullable "v": (DataType::unshredded_variant()),
+        },
+        nullable "maxValues": {
+            nullable "x": LONG,
+            nullable "v": (DataType::unshredded_variant()),
+        },
+        nullable "nullCount": { nullable "x": LONG },
+    };
+    let schema = Arc::new(StructType::new_unchecked([
+        StructField::nullable(ADD_NAME, add),
+        StructField::nullable(REMOVE_NAME, Remove::to_schema()),
+    ]));
+    let mut rows = String::from(
+        r#"{"add":{"path":"live.parquet","partitionValues":{},"size":100,"modificationTime":1,"dataChange":false,"stats_parsed":{"numRecords":1,"minValues":{"x":12},"maxValues":{"x":12},"nullCount":{"x":0}}}}
+{"remove":{"path":"old.parquet","deletionTimestamp":1,"dataChange":false}}
+{"remove":{"path":"recent.parquet","deletionTimestamp":1797422400000,"dataChange":false}}
+"#,
+    );
+    let raw_stats = r#"{"minValues":{"x":1,"v":"r?Mw50rBa4#JuK[0SsI2zV%j#"},"maxValues":{"x":12}}"#;
+    if sidecar {
+        let raw_add = serde_json::json!({"add": {
+            "path": "raw.parquet", "partitionValues": {}, "size": 100, "modificationTime": 1,
+            "dataChange": false, "stats": raw_stats,
+            "stats_parsed": {"numRecords": 2, "minValues": {"x": 10}, "maxValues": {"x": 12}}
+        }});
+        rows.push_str(&raw_add.to_string());
+    }
+    let arrow_schema = schema.as_ref().try_into_arrow().unwrap();
+    let batch = crate::arrow::json::ReaderBuilder::new(Arc::new(arrow_schema))
+        .build(rows.as_bytes())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(log_dir.join(name)).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    // WHEN: Reading that single file with both checkpoint projections enabled.
+    let reader = LogFileActionReader::new(
+        &root,
+        ActionSelection {
+            stats: true,
+            ..Default::default()
+        },
+    )
+    .with_checkpoint_stats_schema(stats_with_variant_bounds)
+    .with_checkpoint_tombstones();
+    let sync = Arc::new(SyncEngine::new());
+    let parquet = Arc::new(CheckpointProjection(sync.parquet_handler()));
+    let engine = CountingEngine::new(Arc::new(
+        DelegatingEngine::new(sync).with_parquet_handler(parquet),
+    ));
+    let file = if sidecar {
+        let size = std::fs::metadata(log_dir.join(name)).unwrap().len();
+        LogFile::sidecar(root.log_root().unwrap().join(name).unwrap(), 2, Some(size)).unwrap()
+    } else {
+        local_file(&root, name)
+    };
+    let read = reader.read(&engine, &file).unwrap();
+
+    // THEN: The decoder gets the typed bounds as JSON and the caller sees the tombstone.
+    let (actions, _, _) = collect(read);
+    assert_eq!(actions.len(), if sidecar { 4 } else { 3 });
+    assert_eq!(actions[0].path, "live.parquet");
+    let stats: serde_json::Value =
+        serde_json::from_str(actions[0].stats.as_deref().unwrap()).unwrap();
+    assert_eq!(stats["minValues"]["x"], 12);
+    assert_eq!(stats["maxValues"]["x"], 12);
+    assert!(stats["minValues"].get("v").is_none());
+    assert_eq!(actions[1].kind, FileActionKind::Remove);
+    assert_eq!(actions[1].path, "old.parquet");
+    assert_eq!(actions[1].deletion_timestamp, Some(1));
+    assert_eq!(actions[2].path, "recent.parquet");
+    assert_eq!(actions[2].deletion_timestamp, Some(1797422400000));
+    if sidecar {
+        assert_eq!(actions[3].path, "raw.parquet");
+        assert_eq!(actions[3].stats.as_deref(), Some(raw_stats));
+    }
+    assert_eq!(engine.parquet.op_count(), 1);
 }
