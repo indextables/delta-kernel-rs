@@ -42,9 +42,20 @@ mod tests;
 ///   In-Commit Timestamp reading) needs access to the commit file at the snapshot version.
 /// - `max_published_version`: The highest published commit file version, or `None` if no published
 ///   commits were found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// @spec KERNEL-API-001
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[internal_api]
-pub(crate) struct LogSegmentFiles<Location = FileMeta> {
+pub(crate) struct LogSegmentFiles {
+    pub ascending_commit_files: Vec<ParsedLogPath>,
+    pub ascending_compaction_files: Vec<ParsedLogPath>,
+    pub checkpoint_parts: Vec<ParsedLogPath>,
+    pub latest_crc_file: Option<ParsedLogPath>,
+    pub latest_commit_file: Option<ParsedLogPath>,
+    pub max_published_version: Option<Version>,
+}
+
+/// The listing accumulator's output for owned or compact paths.
+pub(crate) struct ListedLogSegmentFiles<Location> {
     pub ascending_commit_files: Vec<ParsedLogPath<Location>>,
     pub ascending_compaction_files: Vec<ParsedLogPath<Location>>,
     pub checkpoint_parts: Vec<ParsedLogPath<Location>>,
@@ -53,7 +64,7 @@ pub(crate) struct LogSegmentFiles<Location = FileMeta> {
     pub max_published_version: Option<Version>,
 }
 
-impl<Location> Default for LogSegmentFiles<Location> {
+impl<Location> Default for ListedLogSegmentFiles<Location> {
     fn default() -> Self {
         Self {
             ascending_commit_files: Vec::new(),
@@ -123,8 +134,16 @@ fn delta_log_listing_end(log_root: &Url, end_version: Version) -> KernelResult<U
 ///
 /// `parts` must arrive in ascending file name order, which log listing provides: a multi-part
 /// checkpoint only accumulates while its parts arrive in order.
+// @spec KERNEL-API-001
 #[internal_api]
-fn group_checkpoint_parts<Location>(
+#[inline]
+fn group_checkpoint_parts(
+    parts: Vec<ParsedLogPath>,
+) -> HashMap<CheckpointInstance, Vec<ParsedLogPath>> {
+    group_checkpoint_parts_by_location(parts)
+}
+
+fn group_checkpoint_parts_by_location<Location>(
     parts: Vec<ParsedLogPath<Location>>,
 ) -> HashMap<CheckpointInstance, Vec<ParsedLogPath<Location>>> {
     debug_assert!(
@@ -310,7 +329,7 @@ pub(crate) enum CheckpointHandling {
 /// reach EOF, at which point we check for complete checkpoints and update our state.
 pub(crate) struct ListingAccumulator<Location> {
     /// The result being built up.
-    output: LogSegmentFiles<Location>,
+    output: ListedLogSegmentFiles<Location>,
     /// Checkpoint parts at the current version, until the version is complete.
     pending_checkpoint_parts: Vec<ParsedLogPath<Location>>,
     end_version: Option<Version>,
@@ -339,7 +358,7 @@ impl<Location: ListingMetadata> ListingAccumulator<Location> {
         checkpoint_handling: CheckpointHandling,
     ) -> Self {
         Self {
-            output: LogSegmentFiles::default(),
+            output: ListedLogSegmentFiles::default(),
             pending_checkpoint_parts: Vec::new(),
             end_version,
             group_version: None,
@@ -412,10 +431,11 @@ impl<Location: ListingMetadata> ListingAccumulator<Location> {
             return;
         }
         let pending_checkpoint_parts = std::mem::take(&mut self.pending_checkpoint_parts);
-        let Some((_, complete_checkpoint)) = group_checkpoint_parts(pending_checkpoint_parts)
-            .into_iter()
-            .filter(|(instance, part_files)| instance.is_complete(part_files))
-            .max_by(|(a, _), (b, _)| a.cmp(b))
+        let Some((_, complete_checkpoint)) =
+            group_checkpoint_parts_by_location(pending_checkpoint_parts)
+                .into_iter()
+                .filter(|(instance, part_files)| instance.is_complete(part_files))
+                .max_by(|(a, _), (b, _)| a.cmp(b))
         else {
             return;
         };
@@ -446,7 +466,7 @@ impl<Location: ListingMetadata> ListingAccumulator<Location> {
         }
     }
 
-    pub(crate) fn finish(mut self) -> LogSegmentFiles<Location> {
+    pub(crate) fn finish(mut self) -> ListedLogSegmentFiles<Location> {
         if let Some(version) = self.group_version {
             self.select_checkpoint_for_group(version);
         }
@@ -539,7 +559,15 @@ impl LogSegmentFiles {
             acc.push(file);
         }
 
-        Ok(acc.finish())
+        let listed = acc.finish();
+        Ok(Self {
+            ascending_commit_files: listed.ascending_commit_files,
+            ascending_compaction_files: listed.ascending_compaction_files,
+            checkpoint_parts: listed.checkpoint_parts,
+            latest_crc_file: listed.latest_crc_file,
+            latest_commit_file: listed.latest_commit_file,
+            max_published_version: listed.max_published_version,
+        })
     }
 
     pub(crate) fn ascending_commit_files(&self) -> &Vec<ParsedLogPath> {
