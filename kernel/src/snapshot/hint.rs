@@ -217,10 +217,9 @@ impl SnapshotHint {
     /// `files` is the checkpoint and the commits after it, as [`LogDiscovery`] returns them; the
     /// hint's version is theirs. Kernel validates the files' shape and, when the snapshot is built,
     /// the protocol and metadata exactly as a snapshot load does
-    /// ([`TableConfiguration::try_new`] and
-    /// [`TableConfiguration::ensure_operation_supported`] for a snapshot load). It trusts that the
-    /// protocol and metadata came from these files. The published-commit watermark is inferred
-    /// from the commits.
+    /// ([`TableConfiguration::try_new`] and [`TableConfiguration::ensure_snapshot_load_supported`]).
+    /// Kernel trusts that the protocol and metadata came from these files. The published-commit
+    /// watermark is inferred from the commits.
     ///
     /// # Errors
     ///
@@ -231,7 +230,6 @@ impl SnapshotHint {
     ///
     /// [`LogDiscovery`]: crate::log_discovery::LogDiscovery
     /// [`TableConfiguration::try_new`]: crate::table_configuration::TableConfiguration::try_new
-    /// [`TableConfiguration::ensure_operation_supported`]: crate::table_configuration::TableConfiguration::ensure_operation_supported
     pub fn try_from_log_files(
         root: &TableRoot,
         files: &LogFileSet,
