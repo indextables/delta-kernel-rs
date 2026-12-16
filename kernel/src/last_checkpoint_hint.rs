@@ -465,11 +465,15 @@ impl LastCheckpointHint {
                 let result = Self::from_bytes_with_oversized_fields_dropped(&data)
                     .inspect_err(|e| warn!("invalid _last_checkpoint JSON: {e}"))
                     .ok()
-                    // Kernel cannot tell which checkpoint a hint describes if its `checkpointType`
-                    // is unrecognized or its AMT fields are inconsistent. Such a hint is dropped so
-                    // the reader falls back to log replay.
                     .filter(|hint| {
-                        if let Some(problem) = hint.unsupported_format_reason() {
+                        let problem = hint.unsupported_format_reason().or_else(|| {
+                            // For an AMT checkpoint, zero parts can mean zero leaves.
+                            (hint.checkpoint_type.is_none()
+                                && hint.v2_checkpoint.is_none()
+                                && hint.parts == Some(0))
+                            .then_some("has zero parts for a multi-part checkpoint")
+                        });
+                        if let Some(problem) = problem {
                             warn!(
                                 version = hint.version,
                                 "_last_checkpoint {problem}; dropping"
@@ -614,6 +618,11 @@ mod tests {
     #[case::valid(
         ReadBehavior::Data(br#"{"version": 5, "size": 10}"#),
         LastCheckpointReadOutcome::Success,
+        false
+    )]
+    #[case::zero_parts(
+        ReadBehavior::Data(br#"{"version": 5, "size": 10, "parts": 0}"#),
+        LastCheckpointReadOutcome::Invalid,
         false
     )]
     #[case::empty_file(ReadBehavior::Data(b""), LastCheckpointReadOutcome::Invalid, false)]
@@ -901,6 +910,11 @@ mod tests {
     #[case::unknown_checkpoint_type(
         r#"{"version": 5, "size": 10, "checkpointType": "SomethingNewer"}"#,
         false
+    )]
+    #[case::amt_with_zero_leaves(
+        r#"{"version": 6, "size": -1, "parts": 0, "checkpointType": "AdaptiveMetadataTree",
+            "amtCheckpoint": {"manifestCommitVersion": 6, "leaves": []}}"#,
+        true
     )]
     fn try_read_drops_unrecognized_or_inconsistent_checkpoint_type(
         #[case] json: &str,
