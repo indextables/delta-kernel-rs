@@ -326,6 +326,8 @@ enum ListedLocation {
     Relative { size: FileSize, last_modified: i64 },
 }
 
+// This private alias is not part of the FFI headers.
+/// cbindgen:ignore
 type CompactLogPath = ParsedLogPath<ListedLocation>;
 
 impl ListingMetadata for ListedLocation {
