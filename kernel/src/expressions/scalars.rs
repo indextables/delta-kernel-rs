@@ -1749,15 +1749,20 @@ mod tests {
     // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001, CORE-SRD-PART-002, CORE-SRD-PART-003
     #[test]
     fn timestamp_partition_requires_a_date_time_separator() -> KernelResult<()> {
-        let raw = "2024-01-0203:04:05";
         for dtype in [PrimitiveType::Timestamp, PrimitiveType::TimestampNtz] {
-            assert!(
-                matches!(
-                    dtype.parse_partition_value(raw),
-                    Err(KernelError::ParseError(..))
-                ),
-                "{dtype}"
-            );
+            for raw in [
+                "2024-01-0203:04:05",
+                "2024-01-0203: 04:05",
+                "2024-01-02 03: 04:05",
+            ] {
+                assert!(
+                    matches!(
+                        dtype.parse_partition_value(raw),
+                        Err(KernelError::ParseError(..))
+                    ),
+                    "{dtype}: {raw}"
+                );
+            }
             assert_eq!(
                 dtype.parse_partition_value("2024-01-02 03:04:05")?,
                 dtype.parse_scalar("2024-01-02 03:04:05")?
