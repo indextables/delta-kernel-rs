@@ -34,7 +34,7 @@ pub trait TransactionType: private::Sealed {
 ///
 /// Shared setters preserve the transaction type. Constructors, type-specific setters, and
 /// `build` are provided by the specialized implementations for [`CreateTable`] and [`UpdateTable`].
-/// Use [`create_table`](super::create_table::create_table) or
+/// Use `create_table` or
 /// [`Snapshot::update_table`](crate::Snapshot::update_table) to obtain a builder.
 /// Both entry points select [`Imperative`]. With `declarative-plans`, use `with_execution_mode`
 /// to select another mode before building the transaction.
