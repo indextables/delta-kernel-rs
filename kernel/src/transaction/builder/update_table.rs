@@ -33,7 +33,7 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// This builder does not create or replace tables. Construct it with
 /// [`Snapshot::update_table`](crate::Snapshot::update_table); operation, engine info, and
 /// `data_change` cannot be changed afterward.
-/// [`build`](UpdateTableTransactionBuilder::build) validates the accumulated intent and constructs
+/// `build` validates the accumulated intent and constructs
 /// the transaction.
 ///
 /// # Schema changes
@@ -54,7 +54,7 @@ use crate::{Engine, Error, KernelError, KernelResult, Result};
 /// Set `data_change` when constructing the builder: `true` for logical data changes, or `false`
 /// for metadata-only changes and data-preserving rewrites. `ALTER TABLE` requires `false` and at
 /// least one schema or property change, while blind append requires `true`.
-/// [`build`](UpdateTableTransactionBuilder::build) rejects incompatible intent; commit validates
+/// `build` rejects incompatible intent; commit validates
 /// the staged file actions and rejects any staged data-file batches or manifest writes for
 /// `ALTER TABLE`.
 ///
@@ -153,16 +153,16 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Values merge into the existing configuration; unrelated properties are preserved. Repeated
     /// calls merge, and a later call's value for the same canonical key wins. Within a single call,
     /// two entries for the same `delta.*` key (including exact duplicates and case variants) are
-    /// rejected at [`build`](Self::build). Non-`delta.*` application properties are accepted with
+    /// rejected at `build`. Non-`delta.*` application properties are accepted with
     /// their original key casing. Recognized config-only `delta.*` keys are rewritten to their
-    /// canonical form and value-validated during [`build`](Self::build). When a call sets
+    /// canonical form and value-validated during `build`. When a call sets
     /// `delta.logRetentionDuration` or `delta.deletedFileRetentionDuration`, `build` also rejects
     /// the update if the resulting log retention is shorter than deleted-file retention (absent
     /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
     ///
     /// Feature-enabling `delta.*` properties (for example `delta.enableDeletionVectors`),
     /// `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys are rejected.
-    /// Property changes are applied during [`build`](Self::build). For `ALTER TABLE`, requested
+    /// Property changes are applied during `build`. For `ALTER TABLE`, requested
     /// adds always emit Metadata, including when every value already matches the current
     /// configuration. Data operations skip unchanged values so Metadata is emitted only when at
     /// least one added value actually changes.
@@ -186,8 +186,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// Only non-`delta.*` application properties may be removed. Removing a key that is not present
     /// is not an error. Repeated calls accumulate keys. Adding and removing the same key in one
-    /// transaction is rejected during [`build`](Self::build). Removals are applied during
-    /// [`build`](Self::build). For `ALTER TABLE`, requested removals always emit Metadata,
+    /// transaction is rejected during `build`. Removals are applied during
+    /// `build`. For `ALTER TABLE`, requested removals always emit Metadata,
     /// including when every key is already absent. Data operations drop absent keys so Metadata is
     /// emitted only when at least one removed key actually exists.
     pub fn with_table_properties_removed<I, K>(mut self, keys: I) -> Self
@@ -232,7 +232,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// must be nullable because existing data files do not contain it. On column-mapping tables,
     /// Kernel assigns or preserves column-mapping IDs and physical names.
     ///
-    /// Schema changes are applied in call order and validated by [`build`](Self::build).
+    /// Schema changes are applied in call order and validated by `build`.
     pub fn add_column(mut self, field: StructField) -> Self {
         self.local_state
             .schema_changes
@@ -249,7 +249,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// sibling. On column-mapping tables, Kernel assigns or preserves column-mapping IDs and
     /// physical names.
     ///
-    /// Schema changes are applied in call order and validated by [`build`](Self::build).
+    /// Schema changes are applied in call order and validated by `build`.
     pub fn add_column_at(mut self, parent: ColumnName, field: StructField) -> Self {
         self.local_state
             .schema_changes
@@ -276,7 +276,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Removing a domain that does not exist is a no-op.
     ///
     /// Each domain may occur only once across additions and removals. Conflicts are rejected by
-    /// [`build`](Self::build).
+    /// `build`.
     pub fn with_domain_metadata_removed(mut self, domain: impl Into<String>) -> Self {
         self.local_state
             .domain_metadata_removals

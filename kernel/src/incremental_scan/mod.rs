@@ -90,7 +90,7 @@ impl IncrementalScanBuilder {
     /// that's important — the snapshot's `log_tail` carries staged commits that a fresh
     /// storage listing would miss.
     ///
-    /// Validates only the target's reader features via [`Operation::Scan`]. By the protocol's
+    /// Validates only the target's reader features via `Operation::Scan`. By the protocol's
     /// feature-immutability rule, the target's `readerFeatures` is a superset of every
     /// reader feature used in any commit in `(base_version, target_version]`. Of the fields
     /// kernel itself decodes from each row (path + deletionVector.*), only
@@ -335,12 +335,12 @@ impl IncrementalScanStream {
     /// data structure they prefer.
     ///
     /// # Errors
-    /// - [`KernelError::IOError`], [`KernelError::ObjectStore`], or [`KernelError::Reqwest`] on
+    /// - [`KernelError::IOError`], `KernelError::ObjectStore`, or `KernelError::Reqwest` on
     ///   transient I/O while reading commit JSONs. Retryable by rebuilding the stream.
     /// - [`KernelError::FileNotFound`] if a commit was vacuumed between
     ///   [`IncrementalScanBuilder::build`] and stream consumption. Rebuilding will likely return
     ///   `Ok(None)` (commits unavailable); fall back to [`crate::Snapshot::scan_builder`].
-    /// - [`KernelError::MalformedJson`] or [`KernelError::Arrow`] (default-engine) on commit JSON
+    /// - [`KernelError::MalformedJson`] or `KernelError::Arrow` (default-engine) on commit JSON
     ///   corruption. Not retryable.
     /// - [`KernelError::Generic`] on malformed `deletionVector` fields in a commit row, or on
     ///   "cannot finish a stream that previously errored" when a terminal method is called after a
@@ -370,7 +370,7 @@ impl IncrementalScanStream {
     /// and the consumer prefers the simpler eager shape over the iterator pattern.
     ///
     /// The returned `Vec` may contain multiple batches per source commit: the engine is
-    /// free to split a commit's rows across [`ActionsBatch`] yields (e.g. by JSON-reader
+    /// free to split a commit's rows across `ActionsBatch` yields (e.g. by JSON-reader
     /// batch-size limits). One yielded batch produces at most one `Vec` entry, and a
     /// commit whose Adds were all cancelled by later Removes produces no entry at all.
     ///
@@ -378,7 +378,6 @@ impl IncrementalScanStream {
     /// See [`into_summary`].
     ///
     /// [`into_summary`]: Self::into_summary
-    /// [`ActionsBatch`]: crate::log_replay::ActionsBatch
     pub fn into_listing(mut self) -> KernelResult<IncrementalListing> {
         let mut add_files: Vec<FilteredEngineData> = Vec::new();
         for item in self.by_ref() {
@@ -523,7 +522,7 @@ impl std::fmt::Debug for IncrementalScanStream {
 /// Live file-key sets without cross-snapshot classification, returned by
 /// [`IncrementalScanStream::into_summary`].
 ///
-/// Each set element is a [`FileActionKey`] of `(path, dv_unique_id)`. Consumers should match
+/// Each set element is a `FileActionKey` of `(path, dv_unique_id)`. Consumers should match
 /// on the full key rather than just the path: the same path with different DV ids (e.g. an
 /// `add(P, dv=new) + remove(P, dv=old)` DV-replacement pair) refers to distinct logical
 /// files, and collapsing to path alone loses that distinction.
