@@ -6444,8 +6444,12 @@ async fn amt_last_checkpoint_hint_bounds_listing(
 // With an AMT hint, a snapshot is built from the commits at and after the hinted version alone:
 // the protocol and metadata come from the manifest commit's checkpoint action, not commit 0.
 #[cfg(feature = "adaptive-metadata-in-dev")]
-#[test]
-fn snapshot_with_amt_last_checkpoint_hint_skips_earlier_commits() -> Result<()> {
+#[rstest]
+#[case::unspecified_leaves(None)]
+#[case::zero_leaves(Some(0))]
+fn snapshot_with_amt_last_checkpoint_hint_skips_earlier_commits(
+    #[case] parts: Option<usize>,
+) -> Result<()> {
     let (engine, table_root) = setup_table()?;
     write_manifest_commit(
         &engine,
@@ -6463,6 +6467,7 @@ fn snapshot_with_amt_last_checkpoint_hint_skips_earlier_commits() -> Result<()> 
     let hint = LastCheckpointHint {
         version: 2,
         size: 1,
+        parts,
         checkpoint_type: Some(CheckpointType::AdaptiveMetadataTree),
         amt_checkpoint: Some(AmtCheckpoint {
             manifest_commit_version: 2,
