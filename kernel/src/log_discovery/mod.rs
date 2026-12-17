@@ -107,7 +107,7 @@ pub enum ProbeStop {
 pub struct ProbedCommit {
     /// The commit version.
     pub version: Version,
-    /// The metadata [`StorageHandler::probe`](crate::StorageHandler::probe) returned.
+    /// The metadata [`StorageHandler::probe`] returned.
     pub file: FileMeta,
 }
 
@@ -326,6 +326,8 @@ enum ListedLocation {
     Relative { size: FileSize, last_modified: i64 },
 }
 
+// This private alias is not part of the FFI headers.
+/// cbindgen:ignore
 type CompactLogPath = ParsedLogPath<ListedLocation>;
 
 impl ListingMetadata for ListedLocation {

@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use serde::de::Error as _;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{debug, info, instrument, warn};
 use url::Url;
 
@@ -207,7 +208,7 @@ struct CheckpointNameFields {
     size: i64,
     parts: Option<usize>,
     size_in_bytes: Option<i64>,
-    v2_checkpoint: Option<V2CheckpointNameFields>,
+    v2_checkpoint: Option<V2CheckpointNameObject>,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     checkpoint_type: Option<CheckpointType>,
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -219,6 +220,30 @@ struct CheckpointNameFields {
 struct V2CheckpointNameFields {
     path: String,
     size_in_bytes: Option<i64>,
+}
+
+struct V2CheckpointNameObject(V2CheckpointNameFields);
+
+impl<'de> Deserialize<'de> for V2CheckpointNameObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V2CheckpointNameVisitor;
+
+        impl<'de> Visitor<'de> for V2CheckpointNameVisitor {
+            type Value = V2CheckpointNameObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a V2 checkpoint object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                V2CheckpointNameFields::deserialize(MapAccessDeserializer::new(map))
+                    .map(V2CheckpointNameObject)
+            }
+        }
+
+        // A derived struct also accepts a positional array. The hint requires an object.
+        deserializer.deserialize_map(V2CheckpointNameVisitor)
+    }
 }
 
 /// One element of [`LastCheckpointV2`]'s `non_file_actions`. A log action is exactly one action
@@ -443,12 +468,14 @@ impl LastCheckpointHint {
             checkpoint_schema: None,
             checksum: None,
             tags: None,
-            v2_checkpoint: fields.v2_checkpoint.map(|v2| LastCheckpointV2 {
-                path: v2.path,
-                size_in_bytes: v2.size_in_bytes,
-                modification_time: None,
-                sidecar_files: None,
-                non_file_actions: None,
+            v2_checkpoint: fields.v2_checkpoint.map(|V2CheckpointNameObject(v2)| {
+                LastCheckpointV2 {
+                    path: v2.path,
+                    size_in_bytes: v2.size_in_bytes,
+                    modification_time: None,
+                    sidecar_files: None,
+                    non_file_actions: None,
+                }
             }),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_type: None,
