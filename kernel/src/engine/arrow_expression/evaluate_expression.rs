@@ -5,7 +5,7 @@ use std::fmt::Display;
 use std::io::Write as _;
 use std::sync::{Arc, LazyLock};
 
-use chrono::{DateTime, Datelike as _, Utc};
+use chrono::{DateTime, Datelike as _, TimeDelta, Utc};
 use itertools::Itertools;
 use tracing::warn;
 
@@ -1320,8 +1320,9 @@ impl Encoder for ExtendedTimestampEncoder<'_> {
 
         const MICROS_PER_CYCLE: i64 = 146_097 * 86_400_000_000;
         let cycles = micros.div_euclid(MICROS_PER_CYCLE);
-        let date = DateTime::from_timestamp_micros(micros.rem_euclid(MICROS_PER_CYCLE))
-            .expect("a date within 400 years of the epoch fits chrono's calendar");
+        // The remainder is within one Gregorian cycle after the epoch.
+        let date =
+            DateTime::UNIX_EPOCH + TimeDelta::microseconds(micros.rem_euclid(MICROS_PER_CYCLE));
         let year = i64::from(date.year()) + 400 * cycles;
         let format = if self.full_precision {
             "-%m-%dT%H:%M:%S%.6f"
@@ -1329,8 +1330,8 @@ impl Encoder for ExtendedTimestampEncoder<'_> {
             "-%m-%dT%H:%M:%S%.3f"
         };
         let suffix = if self.utc { "Z" } else { "" };
-        write!(out, "\"{year:+}{}{suffix}\"", date.format(format))
-            .expect("writing JSON to a byte vector is infallible");
+        // Both formats are valid for this UTC datetime, and the vector has no I/O errors.
+        let _ = write!(out, "\"{year:+}{}{suffix}\"", date.format(format));
     }
 }
 
