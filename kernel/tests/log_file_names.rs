@@ -43,10 +43,21 @@ fn classify_published_log_names(
 #[case("00000000000000000005.checkpoint.0000000000.0000000003.parquet")]
 #[case("00000000000000000005.00000000000000000009.compacted.parquet")]
 #[case("00000000000000000005.0000000000000000009.compacted.json")]
-#[case("00000000000000000005.18446744073709551616.compacted.json")]
+#[case("00000000000000000005.+8446744073709551616.compacted.json")]
 #[case("00000000000000000005.checkpoint.3a0d65cd-4a56-49a8-937b-95f9e3ee90e5/.json")]
 fn ignore_names_outside_the_log_file_grammar(#[case] name: &str) {
     assert_eq!(classify_log_file_name(name), None);
+}
+
+#[test]
+fn an_overflowing_compaction_end_supplies_only_first_version_evidence() {
+    let name = "00000000000000000005.18446744073709551616.compacted.json";
+    let (first, kind) = classify_log_file_name(name).expect("compaction-shaped name");
+    assert_eq!(first, 5);
+    assert!(!matches!(kind, LogFileNameKind::Compaction { .. }));
+
+    let root = Url::parse("memory:///table/_delta_log/").unwrap();
+    assert!(LogFile::try_new(root.join(name).unwrap(), None).is_err());
 }
 
 #[test]
