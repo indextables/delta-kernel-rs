@@ -68,6 +68,8 @@ pub(crate) enum LogPathFileType {
     CompactedCommit {
         hi: Version,
     },
+    // Only returned by the bare-name classifier, never by a replay parser.
+    CompactionWithInvalidEndVersion,
     Crc,
     Unknown,
 }
@@ -144,22 +146,16 @@ pub(crate) struct ParsedLogPath<Location = FileMeta> {
     pub file_type: LogPathFileType,
 }
 
-// Internal helper used by ParsedLogPath::new below. It parses a fixed-length path component.
-// A parsing failure returns None. A wrong length produces None, even if the parse succeeded.
-fn parse_path_part<T: FromStr>(value: &str, expect_len: usize) -> Option<T> {
-    match value.parse() {
-        Ok(result) if value.len() == expect_len => Some(result),
-        _ => None,
-    }
+// Rust's integer parsers also accept a leading `+`, which Delta's filenames forbid.
+fn is_numeric_path_part(value: &str, expect_len: usize) -> bool {
+    value.len() == expect_len && value.bytes().all(|b| b.is_ascii_digit())
 }
 
-// Numeric path components must contain only ASCII digits. Rust's integer parsers also accept a
-// leading `+`, which is not valid in Delta's zero-padded numeric filename components.
 fn parse_numeric_path_part<T: FromStr>(value: &str, expect_len: usize) -> Option<T> {
-    if !value.bytes().all(|b| b.is_ascii_digit()) {
+    if !is_numeric_path_part(value, expect_len) {
         return None;
     }
-    parse_path_part(value, expect_len)
+    value.parse().ok()
 }
 
 // We normally construct ParsedLogPath from FileMeta, but in testing it's convenient to use
@@ -210,6 +206,9 @@ pub enum LogFileNameKind {
         /// The inclusive last version of the compacted range.
         end_version: Version,
     },
+    /// A compaction-shaped name with a valid first version and an end version that overflows.
+    /// The first version is evidence from the name alone. The file cannot be replayed.
+    CompactionWithInvalidEndVersion,
 }
 
 /// Classifies a bare file name directly in `_delta_log` without I/O or allocation.
@@ -221,7 +220,7 @@ pub fn classify_log_file_name(filename: &str) -> Option<(Version, LogFileNameKin
     if filename.contains('/') || filename.chars().any(char::is_control) {
         return None;
     }
-    let (version, _, file_type) = classify_log_name(filename, true, false)?;
+    let (version, _, file_type) = classify_log_name_impl::<true>(filename, true, false)?;
     let kind = match file_type {
         LogPathFileType::Commit => LogFileNameKind::Commit,
         LogPathFileType::ClassicCheckpoint
@@ -229,6 +228,9 @@ pub fn classify_log_file_name(filename: &str) -> Option<(Version, LogFileNameKin
         | LogPathFileType::MultiPartCheckpoint { .. } => LogFileNameKind::Checkpoint,
         LogPathFileType::Crc => LogFileNameKind::Checksum,
         LogPathFileType::CompactedCommit { hi } => LogFileNameKind::Compaction { end_version: hi },
+        LogPathFileType::CompactionWithInvalidEndVersion => {
+            LogFileNameKind::CompactionWithInvalidEndVersion
+        }
         LogPathFileType::StagedCommit | LogPathFileType::Unknown => return None,
     };
     Some((version, kind))
@@ -236,6 +238,14 @@ pub fn classify_log_file_name(filename: &str) -> Option<(Version, LogFileNameKin
 
 /// Classifies a file name in its directory context without allocating a location.
 pub(crate) fn classify_log_name(
+    filename: &str,
+    in_delta_log_dir: bool,
+    in_staged_commits_dir: bool,
+) -> Option<(Version, &str, LogPathFileType)> {
+    classify_log_name_impl::<false>(filename, in_delta_log_dir, in_staged_commits_dir)
+}
+
+fn classify_log_name_impl<const BARE_NAME: bool>(
     filename: &str,
     in_delta_log_dir: bool,
     in_staged_commits_dir: bool,
@@ -276,8 +286,14 @@ pub(crate) fn classify_log_name(
                 LogPathFileType::UuidCheckpoint
             }
             (Some(hi), Some("compacted"), Some("json"), None, None) if in_delta_log_dir => {
-                let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
-                LogPathFileType::CompactedCommit { hi }
+                if !is_numeric_path_part(hi, VERSION_LEN) {
+                    return None;
+                }
+                match hi.parse() {
+                    Ok(hi) => LogPathFileType::CompactedCommit { hi },
+                    Err(_) if BARE_NAME => LogPathFileType::CompactionWithInvalidEndVersion,
+                    Err(_) => return None,
+                }
             }
             (Some("checkpoint"), Some(part_num), Some(num_parts), Some("parquet"), None)
                 if in_delta_log_dir =>
@@ -379,7 +395,9 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
             | LogPathFileType::CompactedCommit { .. }
             | LogPathFileType::Crc
             | LogPathFileType::Unknown => true,
-            LogPathFileType::StagedCommit => false,
+            LogPathFileType::StagedCommit | LogPathFileType::CompactionWithInvalidEndVersion => {
+                false
+            }
         }
     }
 
