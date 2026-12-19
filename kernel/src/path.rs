@@ -68,8 +68,6 @@ pub(crate) enum LogPathFileType {
     CompactedCommit {
         hi: Version,
     },
-    // Only returned by the bare-name classifier, never by a replay parser.
-    CompactionWithInvalidEndVersion,
     Crc,
     Unknown,
 }
@@ -220,7 +218,10 @@ pub fn classify_log_file_name(filename: &str) -> Option<(Version, LogFileNameKin
     if filename.contains('/') || filename.chars().any(char::is_control) {
         return None;
     }
-    let (version, _, file_type) = classify_log_name_impl::<true>(filename, true, false)?;
+    let Some((version, _, file_type)) = classify_log_name(filename, true, false) else {
+        let first = overflowing_compaction_start(filename)?;
+        return Some((first, LogFileNameKind::CompactionWithInvalidEndVersion));
+    };
     let kind = match file_type {
         LogPathFileType::Commit => LogFileNameKind::Commit,
         LogPathFileType::ClassicCheckpoint
@@ -228,24 +229,22 @@ pub fn classify_log_file_name(filename: &str) -> Option<(Version, LogFileNameKin
         | LogPathFileType::MultiPartCheckpoint { .. } => LogFileNameKind::Checkpoint,
         LogPathFileType::Crc => LogFileNameKind::Checksum,
         LogPathFileType::CompactedCommit { hi } => LogFileNameKind::Compaction { end_version: hi },
-        LogPathFileType::CompactionWithInvalidEndVersion => {
-            LogFileNameKind::CompactionWithInvalidEndVersion
-        }
         LogPathFileType::StagedCommit | LogPathFileType::Unknown => return None,
     };
     Some((version, kind))
 }
 
-/// Classifies a file name in its directory context without allocating a location.
-pub(crate) fn classify_log_name(
-    filename: &str,
-    in_delta_log_dir: bool,
-    in_staged_commits_dir: bool,
-) -> Option<(Version, &str, LogPathFileType)> {
-    classify_log_name_impl::<false>(filename, in_delta_log_dir, in_staged_commits_dir)
+/// The first version of a compaction name whose end has every digit of a version but overflows it.
+/// Replay refuses such a name, so it has no [`LogPathFileType`].
+fn overflowing_compaction_start(filename: &str) -> Option<Version> {
+    let (first, end) = filename.strip_suffix(".compacted.json")?.split_once('.')?;
+    let first = parse_numeric_path_part(first, VERSION_LEN)?;
+    let overflows = is_numeric_path_part(end, VERSION_LEN) && end.parse::<Version>().is_err();
+    overflows.then_some(first)
 }
 
-fn classify_log_name_impl<const BARE_NAME: bool>(
+/// Classifies a file name in its directory context without allocating a location.
+pub(crate) fn classify_log_name(
     filename: &str,
     in_delta_log_dir: bool,
     in_staged_commits_dir: bool,
@@ -286,14 +285,8 @@ fn classify_log_name_impl<const BARE_NAME: bool>(
                 LogPathFileType::UuidCheckpoint
             }
             (Some(hi), Some("compacted"), Some("json"), None, None) if in_delta_log_dir => {
-                if !is_numeric_path_part(hi, VERSION_LEN) {
-                    return None;
-                }
-                match hi.parse() {
-                    Ok(hi) => LogPathFileType::CompactedCommit { hi },
-                    Err(_) if BARE_NAME => LogPathFileType::CompactionWithInvalidEndVersion,
-                    Err(_) => return None,
-                }
+                let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
+                LogPathFileType::CompactedCommit { hi }
             }
             (Some("checkpoint"), Some(part_num), Some(num_parts), Some("parquet"), None)
                 if in_delta_log_dir =>
@@ -395,9 +388,7 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
             | LogPathFileType::CompactedCommit { .. }
             | LogPathFileType::Crc
             | LogPathFileType::Unknown => true,
-            LogPathFileType::StagedCommit | LogPathFileType::CompactionWithInvalidEndVersion => {
-                false
-            }
+            LogPathFileType::StagedCommit => false,
         }
     }
 
