@@ -2,7 +2,9 @@
 
 use url::Url;
 
-use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath, STAGED_COMMITS_DIR};
+use crate::path::{
+    DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath, STAGED_COMMITS_DIR, published_commit_file_name,
+};
 use crate::utils::require;
 use crate::{FileMeta, FileSize, KernelError, KernelResult, Version};
 
@@ -64,7 +66,7 @@ impl LogPath {
         };
         // A published commit has exactly one valid name for `version`. Any other name must be a
         // staged commit, which `ParsedLogPath` validates against the staged-commit directory.
-        let subdir = if filename == format!("{version:020}.json") {
+        let subdir = if filename == published_commit_file_name(version) {
             ""
         } else {
             STAGED_COMMITS_DIR

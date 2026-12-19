@@ -1,5 +1,6 @@
 //! Utilities to make working with directory and file paths easier
 
+use std::fmt::Write;
 use std::slice;
 use std::str::FromStr;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -192,6 +193,45 @@ pub(crate) fn is_delta_log_directory(log_root: &Url) -> bool {
     segments.next_back() == Some("")
         && segments.next_back() == Some(DELTA_LOG_DIR)
         && !path_contains_delta_log_dir(segments)
+}
+
+/// The role indicated by the name of a file directly in a Delta table's log directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogFileNameKind {
+    /// A published JSON commit.
+    Commit,
+    /// A classic checkpoint, a UUID-named checkpoint, or one part of a multi-part checkpoint.
+    Checkpoint,
+    /// A version checksum.
+    Checksum,
+    /// A log compaction spanning the first version in the name through `end_version`.
+    Compaction {
+        /// The inclusive last version of the compacted range.
+        end_version: Version,
+    },
+}
+
+/// Classifies a bare file name directly in `_delta_log` without I/O or allocation.
+///
+/// Returns the first version in the name and the file's role. Unknown names and names
+/// from subdirectories return `None`. Classification describes the name alone. It
+/// does not establish that a checkpoint is complete or the file can be replayed.
+pub fn classify_log_file_name(filename: &str) -> Option<(Version, LogFileNameKind)> {
+    if filename.contains('/') || filename.chars().any(char::is_control) {
+        return None;
+    }
+    let (version, _, file_type) = classify_log_name(filename, true, false)?;
+    let kind = match file_type {
+        LogPathFileType::Commit => LogFileNameKind::Commit,
+        LogPathFileType::ClassicCheckpoint
+        | LogPathFileType::UuidCheckpoint
+        | LogPathFileType::MultiPartCheckpoint { .. } => LogFileNameKind::Checkpoint,
+        LogPathFileType::Crc => LogFileNameKind::Checksum,
+        LogPathFileType::CompactedCommit { hi } => LogFileNameKind::Compaction { end_version: hi },
+        LogPathFileType::StagedCommit | LogPathFileType::Unknown => return None,
+    };
+    Some((version, kind))
 }
 
 /// Classifies a file name in its directory context without allocating a location.
@@ -492,7 +532,7 @@ impl ParsedLogPath<Url> {
         table_root: &Url,
         version: Version,
     ) -> KernelResult<Self> {
-        let filename = format!("{version:020}.checkpoint.parquet");
+        let filename = classic_checkpoint_file_name(version);
         let path = Self::create_path(table_root, filename)?;
         if !path.is_checkpoint() {
             return Err(KernelError::internal_error(
@@ -560,8 +600,25 @@ pub fn multipart_checkpoint_name(version: Version, part_num: u32, num_parts: u32
 
 // TODO(#3058): Consolidate log filename utilities in a dedicated file_names.rs module.
 /// Returns a published commit filename, such as `00000000000000000001.json`.
-pub(crate) fn published_commit_file_name(version: Version) -> String {
-    format!("{version:020}.json")
+pub fn published_commit_file_name(version: Version) -> String {
+    versioned_file_name("", version, ".json")
+}
+
+/// Returns the table-relative path of a published commit, including `_delta_log/`.
+pub fn published_commit_file_path(version: Version) -> String {
+    versioned_file_name(DELTA_LOG_DIR_WITH_SLASH, version, ".json")
+}
+
+/// Returns a classic checkpoint filename, such as `00000000000000000001.checkpoint.parquet`.
+pub fn classic_checkpoint_file_name(version: Version) -> String {
+    versioned_file_name("", version, ".checkpoint.parquet")
+}
+
+fn versioned_file_name(prefix: &str, version: Version, suffix: &str) -> String {
+    let mut name = String::with_capacity(prefix.len() + VERSION_LEN + suffix.len());
+    // Writing to a String never returns a formatting error.
+    let _ = write!(&mut name, "{prefix}{version:020}{suffix}");
+    name
 }
 
 /// A checkpoint sidecar is a uniquely-named parquet file: `{unique}.parquet` where `unique` is
