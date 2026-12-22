@@ -465,7 +465,8 @@ const M: &str = "metaData";
 const C: &str = "checkpointMetadata";
 
 /// The row groups hold a filler action, `protocol`, the V2 marker if any, `metaData` if any, and a
-/// filler action.
+/// filler action. An action a commit supplies stays in the projection, so an engine that merges
+/// the reads of adjacent columns sends no more requests than for a checkpoint holding it.
 #[rstest]
 #[case::known_v1(Some(false), false, true, false, LogStateSelection::ReaderProtocol, Some(vec![vec![P], vec![P]]))]
 #[case::known_v1_both(Some(false), false, true, false, LogStateSelection::ReaderProtocolAndMetadataId, Some(vec![vec![P, M], vec![P, M], vec![M], vec![M]]))]
@@ -479,7 +480,7 @@ const C: &str = "checkpointMetadata";
     LogStateSelection::ReaderProtocol,
     None
 )]
-#[case::metadata_in_a_commit(None, true, false, true, LogStateSelection::ReaderProtocol, Some(vec![vec![P, C], vec![P, C]]))]
+#[case::metadata_in_a_commit(None, true, false, true, LogStateSelection::ReaderProtocol, Some(vec![vec![P, M, C], vec![P, M, C]]))]
 fn a_row_group_is_projected_to_the_open_questions(
     #[case] is_v2: Option<bool>,
     #[case] marker: bool,

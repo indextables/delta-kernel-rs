@@ -294,8 +294,10 @@ impl Replay {
         };
         let mut checks = CheckpointChecks {
             v2,
-            protocol_settled: self.commits_hold_protocol,
-            metadata_settled: self.commits_hold_metadata,
+            commits_hold_protocol: self.commits_hold_protocol,
+            commits_hold_metadata: self.commits_hold_metadata,
+            protocol_present: false,
+            metadata_present: false,
         };
         let parquet = if file.location().path().ends_with(".parquet") {
             Some(match file.to_file_meta() {
@@ -340,7 +342,7 @@ impl Replay {
             }
         }
         if checks.v2 == Some(true) && !checks.settled() {
-            let missing = match (checks.protocol_settled, checks.metadata_settled) {
+            let missing = match (checks.protocol_settled(), checks.metadata_settled()) {
                 (false, false) => "protocol and metaData",
                 (false, true) => "protocol",
                 _ => "metaData",
@@ -376,13 +378,23 @@ impl Replay {
 /// or the checkpoint itself is seen to hold it: the commit's is the effective one in any case.
 struct CheckpointChecks {
     v2: Option<bool>,
-    protocol_settled: bool,
-    metadata_settled: bool,
+    commits_hold_protocol: bool,
+    commits_hold_metadata: bool,
+    protocol_present: bool,
+    metadata_present: bool,
 }
 
 impl CheckpointChecks {
+    fn protocol_settled(&self) -> bool {
+        self.commits_hold_protocol || self.protocol_present
+    }
+
+    fn metadata_settled(&self) -> bool {
+        self.commits_hold_metadata || self.metadata_present
+    }
+
     fn settled(&self) -> bool {
-        self.protocol_settled && self.metadata_settled
+        self.protocol_settled() && self.metadata_settled()
     }
 
     /// With both actions settled, the checkpoint's type no longer matters.
@@ -390,13 +402,16 @@ impl CheckpointChecks {
         replay.complete() && (self.v2 == Some(false) || self.settled())
     }
 
+    /// The leaves to read next. An action a commit holds stays in the projection until the
+    /// checkpoint is seen to hold it too: an engine reads adjacent columns with one request, and
+    /// leaving out the column between two others would split it.
     fn projection(&self, replay: &Replay) -> SchemaRef {
         let mut fields = replay.fields();
         if self.v2 != Some(false) {
-            if !self.protocol_settled && !replay.needs_protocol() {
+            if !self.protocol_present && !replay.needs_protocol() {
                 fields.push(protocol_field(false));
             }
-            if !self.metadata_settled && !replay.needs_id() {
+            if !self.metadata_present && !replay.needs_id() {
                 fields.push(metadata_field());
             }
         }
@@ -420,16 +435,18 @@ impl CheckpointChecks {
             self.v2 = Some(true);
         }
         if self.v2 != Some(false) {
-            if !self.protocol_settled && projection.field(PROTOCOL_NAME).is_some() {
-                self.protocol_settled = has_checkpoint_action(batch, PROTOCOL_NAME);
+            if !self.protocol_present && projection.field(PROTOCOL_NAME).is_some() {
+                self.protocol_present = has_checkpoint_action(batch, PROTOCOL_NAME);
             }
-            if !self.metadata_settled && projection.field(METADATA_NAME).is_some() {
-                self.metadata_settled = has_checkpoint_action(batch, METADATA_NAME);
+            if !self.metadata_present && projection.field(METADATA_NAME).is_some() {
+                self.metadata_present = has_checkpoint_action(batch, METADATA_NAME);
             }
         }
-        replay.visit(file.version(), batch).map_err(|error| {
-            KernelError::InvalidCheckpoint(format!("checkpoint {}: {error}", file.location()))
-        })
+        replay
+            .visit(file.version(), batch)
+            .map_err(|error| {
+                KernelError::InvalidCheckpoint(format!("checkpoint {}: {error}", file.location()))
+            })
     }
 }
 
