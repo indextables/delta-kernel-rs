@@ -1091,27 +1091,12 @@ impl PrimitiveType {
             // epoch. The difference arises mostly in how they are to be handled on the engine
             // side - i.e. timestampNTZ is not adjusted to UTC, this is just so we can
             // (de-)serialize it as a date string.
-            TimestampNtz | Timestamp => {
-                let mut timestamp = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f");
-
-                if timestamp.is_err() && *self == Timestamp {
-                    // `%+` is chrono's relaxed ISO 8601 / RFC 3339 parser: unlike the stricter
-                    // DateTime::parse_from_rfc3339, it also accepts a space or lowercase `t`
-                    // separator and colon-less offsets (e.g. `+0530`).
-                    timestamp = DateTime::parse_from_str(raw, "%+").map(|dt| dt.naive_utc());
-                }
-                let timestamp = timestamp.map_err(|_| self.parse_error(raw))?;
-                let timestamp = Utc.from_utc_datetime(&timestamp);
-                let micros = timestamp
-                    .signed_duration_since(DateTime::UNIX_EPOCH)
-                    .num_microseconds()
-                    .ok_or(self.parse_error(raw))?;
-                match self {
-                    Timestamp => Ok(Scalar::Timestamp(micros)),
-                    TimestampNtz => Ok(Scalar::TimestampNtz(micros)),
-                    _ => unreachable!(),
-                }
-            }
+            Timestamp => chrono_timestamp_micros(raw, true, i32::MAX)
+                .map(Scalar::Timestamp)
+                .ok_or_else(|| self.parse_error(raw)),
+            TimestampNtz => chrono_timestamp_micros(raw, false, i32::MAX)
+                .map(Scalar::TimestampNtz)
+                .ok_or_else(|| self.parse_error(raw)),
             IntervalYearMonth(dtype) => parse_year_month_interval(raw, *dtype),
             IntervalDayTime(dtype) => parse_day_time_interval(raw, *dtype),
             // Kernel does not support parsing text into Geometry/Geography types yet.
@@ -1125,8 +1110,9 @@ impl PrimitiveType {
     /// Parses recorded Delta partition text as this primitive type.
     ///
     /// Empty text is a typed NULL. A decimal value must be representable exactly at the
-    /// declared precision and scale. A timestamp may have whitespace around it and one-digit clock
-    /// fields, as Spark's cast of the text allows. Other types use the encoding of
+    /// declared precision and scale. A timestamp has the value of Spark's cast of the text, which
+    /// allows whitespace around it, one-digit fields and offsets of up to 18 hours; without a zone
+    /// it is UTC, whatever zone a session would give it. Other types use the encoding of
     /// [`Self::parse_scalar`].
     ///
     /// # Errors
@@ -1140,19 +1126,23 @@ impl PrimitiveType {
                 .map(Scalar::Decimal)
                 .ok_or_else(|| self.parse_error(raw)),
             Self::Timestamp | Self::TimestampNtz if !raw.is_empty() => {
-                let canonical = |text: &str| {
-                    let separated = match self {
-                        Self::Timestamp => text.split_once([' ', 'T', 't']),
-                        _ => text.split_once(' '),
-                    };
-                    separated.is_some_and(|(date, time)| partition_timestamp_parts(date, time))
-                };
-                if canonical(raw) {
-                    return self.parse_scalar(raw);
+                let zoned = *self == Self::Timestamp;
+                match partition_timestamp_micros(raw, zoned) {
+                    Some(micros) if zoned => Ok(Scalar::Timestamp(micros)),
+                    Some(micros) => Ok(Scalar::TimestampNtz(micros)),
+                    // Keep the original interpretation of two-digit spellings outside the
+                    // Spark cast's partition forms, with the same offset bound as above.
+                    None if has_two_digit_clock(raw, zoned) => {
+                        chrono_timestamp_micros(raw, zoned, MAX_PARTITION_OFFSET_SECS)
+                            .map(if zoned {
+                                Scalar::Timestamp
+                            } else {
+                                Scalar::TimestampNtz
+                            })
+                            .ok_or_else(|| self.parse_error(raw))
+                    }
+                    None => Err(self.parse_error(raw)),
                 }
-                let text = canonical_partition_timestamp(raw).filter(|text| canonical(text));
-                text.and_then(|text| self.parse_scalar(&text).ok())
-                    .ok_or_else(|| self.parse_error(raw))
             }
             _ => self.parse_scalar(raw),
         }
@@ -1243,24 +1233,152 @@ impl PrimitiveType {
     }
 }
 
-/// Checks the date and clock boundaries before Chrono validates and converts the timestamp.
-fn partition_timestamp_parts(date: &str, time: &str) -> bool {
-    let mut parts = date.rsplitn(3, '-');
-    let date_field = |field: &str| {
-        (1..=2).contains(&field.len()) && field.bytes().all(|byte| byte.is_ascii_digit())
+const MAX_PARTITION_OFFSET_SECS: i32 = 18 * 3_600;
+
+/// The relaxed ISO 8601 parser accepts a space or lowercase `t` separator and colon-less offsets.
+fn chrono_timestamp_micros(raw: &str, zoned: bool, max_offset: i32) -> Option<i64> {
+    let timestamp = match NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f") {
+        Ok(timestamp) => timestamp,
+        Err(_) if zoned => {
+            let timestamp = DateTime::parse_from_str(raw, "%+").ok()?;
+            if timestamp.offset().local_minus_utc().abs() > max_offset {
+                return None;
+            }
+            timestamp.naive_utc()
+        }
+        Err(_) => return None,
     };
-    let (Some(day), Some(month), Some(year)) = (parts.next(), parts.next(), parts.next()) else {
+    timestamp
+        .and_utc()
+        .signed_duration_since(DateTime::UNIX_EPOCH)
+        .num_microseconds()
+}
+
+/// Whether Spark's cast trims this character from the ends of a timestamp and of its zone.
+fn is_timestamp_padding(c: char) -> bool {
+    c == ' ' || c.is_ascii_control()
+}
+
+/// Parses `text` as a number of `width` ASCII digits.
+fn parse_digits(text: &str, width: std::ops::RangeInclusive<usize>) -> Option<i32> {
+    let digits = width.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
+/// Splits what follows the seconds of a timestamp into the fraction's digits and the zone.
+fn split_fraction(rest: &str) -> (&str, &str) {
+    let Some(rest) = rest.strip_prefix('.') else {
+        return ("", rest);
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    rest.split_at(digits)
+}
+
+/// The microseconds since the epoch of a partition timestamp, as Spark's cast reads it. Returns
+/// `None` for a text that cast gives NULL, and for one the partition value serialization has no
+/// form for: a clock without seconds, a zone given by name, and, unless the type is `zoned` and
+/// the text has a zone, a `T` separator or a zone.
+///
+/// Like that cast, this trims padding, needs a year of four to six digits, takes one or two digits
+/// per other field, and drops the fraction's digits past microseconds.
+fn partition_timestamp_micros(raw: &str, zoned: bool) -> Option<i64> {
+    let text = raw.trim_matches(is_timestamp_padding);
+    let separator = text.find([' ', 'T'])?;
+    let (date, time) = (&text[..separator], &text[separator + 1..]);
+
+    let unsigned = date.strip_prefix(['+', '-']).unwrap_or(date);
+    let mut fields = unsigned.splitn(3, '-');
+    let mut field = |width| parse_digits(fields.next()?, width);
+    let (year, month, day) = (field(4..=6)?, field(1..=2)?, field(1..=2)?);
+    let year = if date.starts_with('-') { -year } else { year };
+
+    let mut fields = time.splitn(3, ':');
+    let (hour, minute, rest) = (fields.next()?, fields.next()?, fields.next()?);
+    let second_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (second, rest) = rest.split_at(second_digits);
+    let field = |text| parse_digits(text, 1..=2).and_then(|value| u32::try_from(value).ok());
+    let (fraction, zone) = split_fraction(rest);
+    let fraction = &fraction[..fraction.len().min(6)];
+    let micros = fraction
+        .bytes()
+        .fold(0, |value, digit| value * 10 + u32::from(digit - b'0'))
+        * 10_u32.pow(6 - fraction.len() as u32);
+
+    let offset = match zone.trim_start_matches(is_timestamp_padding) {
+        "" if text[separator..].starts_with(' ') => 0,
+        "" => return None,
+        _ if !zoned => return None,
+        "Z" => 0,
+        zone => parse_zone_offset(zone)?,
+    };
+    if !zoned && text[separator..].starts_with('T') {
+        return None;
+    }
+    let local =
+        NaiveDate::from_ymd_opt(year, u32::try_from(month).ok()?, u32::try_from(day).ok()?)?
+            .and_hms_micro_opt(field(hour)?, field(minute)?, field(second)?, micros)?;
+    local
+        .and_utc()
+        .timestamp_micros()
+        .checked_sub(i64::from(offset) * 1_000_000)
+}
+
+/// Parses a numeric zone offset in the spellings Spark reads, in seconds east of UTC: hours of one
+/// or two digits alone or followed by `:` and minutes of one or two digits, or by `:mm:ss`, and
+/// `hhmm` and `hhmmss`. An offset is at most 18 hours.
+fn parse_zone_offset(zone: &str) -> Option<i32> {
+    let body = zone.strip_prefix(['+', '-'])?;
+    let compact = !body.contains(':') && body.len() > 2;
+    let (hours, minutes, seconds) = if compact {
+        let hours = parse_digits(body.get(..2)?, 2..=2)?;
+        let minutes = parse_digits(body.get(2..4)?, 2..=2)?;
+        let seconds = body.get(4..).filter(|seconds| !seconds.is_empty());
+        let seconds = seconds.map_or(Some(0), |seconds| parse_digits(seconds, 2..=2))?;
+        (hours, minutes, seconds)
+    } else {
+        let mut fields = body.splitn(3, ':');
+        let hours = parse_digits(fields.next()?, 1..=2)?;
+        match (fields.next(), fields.next()) {
+            (None, _) => (hours, 0, 0),
+            (Some(minutes), None) => (hours, parse_digits(minutes, 1..=2)?, 0),
+            (Some(minutes), Some(seconds)) => (
+                hours,
+                parse_digits(minutes, 2..=2)?,
+                parse_digits(seconds, 2..=2)?,
+            ),
+        }
+    };
+    let offset = hours * 3_600 + minutes * 60 + seconds;
+    if minutes > 59 || seconds > 59 || offset > MAX_PARTITION_OFFSET_SECS {
+        return None;
+    }
+    Some(if zone.starts_with('-') {
+        -offset
+    } else {
+        offset
+    })
+}
+
+/// Checks the date and clock boundaries before the original parser validates the values.
+fn has_two_digit_clock(raw: &str, zoned: bool) -> bool {
+    let separated = if zoned {
+        raw.split_once([' ', 'T', 't'])
+    } else {
+        raw.split_once(' ')
+    };
+    let Some((date, time)) = separated else {
         return false;
     };
+    let mut fields = date.rsplitn(3, '-');
+    let mut date_field = || fields.next().and_then(|field| parse_digits(field, 1..=2));
+    let (Some(_day), Some(_month)) = (date_field(), date_field()) else {
+        return false;
+    };
+    let year = fields.next().unwrap_or_default();
     let year = year.strip_prefix(['+', '-']).unwrap_or(year);
-    if year.is_empty()
-        || !year.bytes().all(|byte| byte.is_ascii_digit())
-        || !date_field(month)
-        || !date_field(day)
-    {
+    if year.is_empty() || !year.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
-
     let Some(clock) = time.as_bytes().get(..8) else {
         return false;
     };
@@ -1271,56 +1389,6 @@ fn partition_timestamp_parts(date: &str, time: &str) -> bool {
             .chain(&clock[3..5])
             .chain(&clock[6..])
             .all(u8::is_ascii_digit)
-}
-
-/// Rewrites a timestamp that Spark's cast reads, but that is padded or has one-digit clock fields,
-/// with two-digit fields and no padding. Returns `None` for a text that cast gives NULL, or whose
-/// fraction or zone [`PrimitiveType::parse_scalar`] has no form for.
-///
-/// Like that cast, this trims ASCII whitespace and control characters, needs a year of four to six
-/// digits, takes one or two digits per field, and drops the fraction's digits past microseconds.
-fn canonical_partition_timestamp(raw: &str) -> Option<String> {
-    let text = raw.trim_matches(|c: char| c == ' ' || c.is_ascii_control());
-    let separator = text.find([' ', 'T'])?;
-    let (date, time) = (&text[..separator], &text[separator + 1..]);
-    let year = date.strip_prefix(['+', '-']).unwrap_or(date);
-    let year_digits = year.find('-')?;
-    if !(4..=6).contains(&year_digits) || date.len() > "+yyyyyy-mm-dd".len() {
-        return None;
-    }
-
-    let mut fields = time.splitn(3, ':');
-    let (hour, minute, rest) = (fields.next()?, fields.next()?, fields.next()?);
-    let second_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let (second, rest) = rest.split_at(second_digits);
-    let field = |digits: &str, end: u8| {
-        ((1..=2).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| digits.parse::<u8>().ok())
-            .flatten()
-            .filter(|value| *value < end)
-    };
-    let (hour, minute, second) = (field(hour, 24)?, field(minute, 60)?, field(second, 60)?);
-
-    let fraction_digits = rest.strip_prefix('.').map_or(0, |digits| {
-        digits.bytes().take_while(u8::is_ascii_digit).count()
-    });
-    let (fraction, zone) = match fraction_digits {
-        0 => ("", rest),
-        digits => (&rest[..1 + digits.min(6)], &rest[1 + digits..]),
-    };
-    let offset = |zone: &[u8]| {
-        matches!(zone, [b'+' | b'-', digits @ ..] if match digits {
-            [a, b, b':', c, d] | [a, b, c, d] => [a, b, c, d].iter().all(|d| d.is_ascii_digit()),
-            _ => false,
-        })
-    };
-    if !(zone.is_empty() || zone == "Z" || offset(zone.as_bytes())) {
-        return None;
-    }
-    let separator = &text[separator..=separator];
-    Some(format!(
-        "{date}{separator}{hour:02}:{minute:02}:{second:02}{fraction}{zone}"
-    ))
 }
 
 /// Returns the unscaled integer when the numeric partition text is exact at the target scale.
@@ -1861,6 +1929,147 @@ mod tests {
                 .parse_partition_value("2024-01-02T03:04:05")
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// The text of columns `parts` of a row of `testdata/spark_timestamp_casts.txt`.
+    fn cast_table_text(parts: &[&str]) -> String {
+        let mut text = String::new();
+        let joined = parts.concat();
+        let mut rest = joined.as_str();
+        while let Some((plain, escaped)) = rest.split_once("\\u{") {
+            let (code, after) = escaped.split_once('}').unwrap();
+            text.push_str(plain);
+            text.extend(char::from_u32(u32::from_str_radix(code, 16).unwrap()));
+            rest = after;
+        }
+        text + rest
+    }
+
+    /// Spark's own casts over a grid of paddings, dates, separators, clocks and zones. A partition
+    /// value reads as the cast's result, with two kinds of listed exception: spellings the
+    /// partition-value serialization has no form for, which stay refused, and two-digit spellings
+    /// this parser has always read although the cast gives NULL.
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001, CORE-SRD-PART-002, CORE-SRD-PART-004
+    #[test]
+    fn timestamp_partitions_read_as_spark_casts_them() {
+        let table = include_str!("testdata/spark_timestamp_casts.txt");
+        let (mut read, mut refused, mut no_form, mut lenient) = (0, 0, 0, 0);
+        let mut wrong = Vec::new();
+        for row in table.lines().filter(|line| !line.starts_with('#')) {
+            let columns: Vec<&str> = row.split('|').collect();
+            let [left, date, separator, clock, zone, right, casts @ ..] = columns.as_slice() else {
+                panic!("{row}");
+            };
+            let text = cast_table_text(&columns[..6]);
+            let bare_zone = cast_table_text(&[zone]);
+            let bare_zone = bare_zone.trim_matches(|c: char| c == ' ' || c.is_ascii_control());
+            for (dtype, cast) in [PrimitiveType::Timestamp, PrimitiveType::TimestampNtz]
+                .into_iter()
+                .zip(casts)
+            {
+                let ntz = dtype == PrimitiveType::TimestampNtz;
+                let has_form = clock.split(':').count() == 3
+                    && if ntz {
+                        bare_zone.is_empty() && *separator == " "
+                    } else {
+                        (*separator == " " || !bare_zone.is_empty())
+                            && !bare_zone.starts_with(|c: char| c.is_alphabetic() && c != 'Z')
+                    };
+                // The two-digit spellings in this grid that the original partition parser
+                // accepted outside the Spark cast's partition forms. Each keeps its old value.
+                let legacy = left.is_empty()
+                    && right.is_empty()
+                    && matches!(*clock, "03:04:05" | "03:04:60")
+                    && ((bare_zone.is_empty()
+                        && (["24-01-02", "024-01-02", "+24-01-02"].contains(date)
+                            || *clock == "03:04:60"))
+                        || (!ntz
+                            && (matches!(
+                                bare_zone,
+                                "z" | "UTC" | "utc" | "+05 :30" | "+05: 30" | "−05:30"
+                            ) || (bare_zone == "Z"
+                                && (*separator == "t" || *clock == "03:04:60")))));
+                let value = dtype.parse_partition_value(&text);
+                let ok = if legacy {
+                    lenient += 1;
+                    value.as_ref().is_ok_and(|value| {
+                        dtype
+                            .parse_scalar(&text)
+                            .as_ref()
+                            .is_ok_and(|old| value == old)
+                    })
+                } else {
+                    match (cast.parse::<i64>(), &value) {
+                        (
+                            Ok(micros),
+                            Ok(Scalar::Timestamp(value) | Scalar::TimestampNtz(value)),
+                        ) => {
+                            read += 1;
+                            has_form && micros == *value
+                        }
+                        (Ok(_), Err(KernelError::ParseError(quoted, _))) => {
+                            no_form += 1;
+                            !has_form && *quoted == text
+                        }
+                        (Err(_), Err(KernelError::ParseError(quoted, _))) => {
+                            refused += 1;
+                            *quoted == text
+                        }
+                        _ => false,
+                    }
+                };
+                if !ok {
+                    wrong.push(format!("{dtype} {text:?}: Spark {cast}, read as {value:?}"));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        println!("{read} read, {refused} NULL, {no_form} without a form, {lenient} lenient");
+        assert!(read > 300 && refused > 300 && no_form > 300 && lenient > 0);
+    }
+
+    // The value the padding must not change, for each type and with an explicit zone.
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001
+    #[rstest]
+    #[case::left(" ", "")]
+    #[case::right("", " ")]
+    #[case::both("\t", "\n ")]
+    fn timestamp_partition_padding_is_trimmed_on_either_side(
+        #[case] left: &str,
+        #[case] right: &str,
+        #[values("03:04:05", "3:4:5")] clock: &str,
+    ) -> KernelResult<()> {
+        const EXPECTED: i64 = 1_704_164_645_000_000;
+        let raw = format!("{left}2024-01-02 {clock}{right}");
+        assert_eq!(
+            PrimitiveType::TimestampNtz.parse_partition_value(&raw)?,
+            Scalar::TimestampNtz(EXPECTED)
+        );
+        assert_eq!(
+            PrimitiveType::Timestamp.parse_partition_value(&raw)?,
+            Scalar::Timestamp(EXPECTED)
+        );
+        for (zone, offset) in [("Z", 0), ("+05:30", 19_800), ("-5:30", -19_800)] {
+            for separator in [" ", "T"] {
+                let raw = format!("{left}2024-01-02{separator}{clock}{zone}{right}");
+                assert_eq!(
+                    PrimitiveType::Timestamp.parse_partition_value(&raw)?,
+                    Scalar::Timestamp(EXPECTED - offset * 1_000_000),
+                    "{raw:?}"
+                );
+                assert!(
+                    PrimitiveType::TimestampNtz
+                        .parse_partition_value(&raw)
+                        .is_err()
+                );
+            }
+        }
         Ok(())
     }
 
