@@ -656,7 +656,15 @@ pub trait EngineData: AsAny {
     ///
     /// An engine can return `None` if it cannot report the validity of the field independently
     /// of its leaves.
-    fn has_top_level_value(&self, _name: &str) -> Option<bool> {
+    fn has_top_level_value(&self, name: &str) -> Option<bool> {
+        self.top_level_value_count(name).map(|count| count > 0)
+    }
+
+    /// The number of rows with a non-null value at a top-level field, including a struct whose
+    /// fields are all null.
+    ///
+    /// An engine can return `None` as for [`Self::has_top_level_value`].
+    fn top_level_value_count(&self, _name: &str) -> Option<usize> {
         None
     }
 

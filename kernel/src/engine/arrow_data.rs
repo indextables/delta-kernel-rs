@@ -390,12 +390,9 @@ impl EngineData for ArrowEngineData {
         true
     }
 
-    fn has_top_level_value(&self, name: &str) -> Option<bool> {
-        Some(
-            self.data
-                .column_by_name(name)
-                .is_some_and(|column| column.null_count() < column.len()),
-        )
+    fn top_level_value_count(&self, name: &str) -> Option<usize> {
+        let column = self.data.column_by_name(name);
+        Some(column.map_or(0, |column| column.len() - column.null_count()))
     }
 
     #[cfg(feature = "declarative-plans")]

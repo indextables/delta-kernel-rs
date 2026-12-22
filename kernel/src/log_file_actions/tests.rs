@@ -537,3 +537,22 @@ fn commit_discovery_reports_action_presence_and_version_facts() {
     assert!(!facts.has_add && facts.has_remove);
     assert!(facts.version.protocol.is_none() && facts.version.metadata.is_none());
 }
+
+// A read or a discovery that skipped the damaged action would leave an older one in effect.
+// @spec CORE-DKE-KRN-019
+#[rstest]
+#[case::protocol_empty(serde_json::json!({"protocol": {}}))]
+#[case::protocol_without_a_reader_version(serde_json::json!({"protocol": {"minWriterVersion": 7}}))]
+#[case::metadata_empty(serde_json::json!({"metaData": {}}))]
+#[case::metadata_without_an_id(serde_json::json!({"metaData": {"configuration": {}}}))]
+fn a_damaged_action_is_refused_by_a_read_and_by_discovery(#[case] damaged: serde_json::Value) {
+    let table = Memory::new();
+    let commit = table.commit(1, &[damaged]);
+    let reader = LogFileActionReader::new(&table.root, ActionSelection::default());
+    assert!(reader.discover_commit(&table.engine(), &commit).is_err());
+    let read = reader.read(&table.engine(), &commit);
+    assert!(
+        read.and_then(|read| read.batches.collect::<KernelResult<Vec<_>>>())
+            .is_err()
+    );
+}

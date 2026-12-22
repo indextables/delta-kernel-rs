@@ -863,12 +863,47 @@ impl RowVisitor for CommitFactsVisitor {
 
 /// Visits every row of one action kind (`protocol` or `metaData`), keeping the action and
 /// refusing a second, different one.
-struct DistinctAction<T> {
-    kind: &'static str,
+pub(crate) struct DistinctAction<T: 'static> {
+    pub(crate) kind: &'static str,
     version: Version,
     leaves: &'static LazyLock<ColumnNamesAndTypes>,
     visit_at: for<'a> fn(usize, &[&'a dyn GetData<'a>]) -> KernelResult<Option<T>>,
-    action: Option<T>,
+    pub(crate) action: Option<T>,
+    /// The number of actions visited.
+    pub(crate) visited: usize,
+}
+
+impl<T: PartialEq> DistinctAction<T> {
+    pub(crate) fn new(
+        kind: &'static str,
+        version: Version,
+        leaves: &'static LazyLock<ColumnNamesAndTypes>,
+        visit_at: for<'a> fn(usize, &[&'a dyn GetData<'a>]) -> KernelResult<Option<T>>,
+    ) -> Self {
+        Self {
+            kind,
+            version,
+            leaves,
+            visit_at,
+            action: None,
+            visited: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, action: T) -> KernelResult<()> {
+        self.visited += 1;
+        match &self.action {
+            None => self.action = Some(action),
+            Some(kept) => require!(
+                *kept == action,
+                KernelError::generic(format!(
+                    "the log holds two different {} actions at version {}",
+                    self.kind, self.version
+                ))
+            ),
+        }
+        Ok(())
+    }
 }
 
 impl<T: PartialEq> RowVisitor for DistinctAction<T> {
@@ -878,18 +913,8 @@ impl<T: PartialEq> RowVisitor for DistinctAction<T> {
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         for row in 0..row_count {
-            let Some(action) = (self.visit_at)(row, getters)? else {
-                continue;
-            };
-            match &self.action {
-                None => self.action = Some(action),
-                Some(kept) => require!(
-                    *kept == action,
-                    KernelError::generic(format!(
-                        "the log holds two different {} actions at version {}",
-                        self.kind, self.version
-                    ))
-                ),
+            if let Some(action) = (self.visit_at)(row, getters)? {
+                self.push(action)?;
             }
         }
         Ok(())
@@ -914,6 +939,7 @@ impl VersionFactsVisitor<'_> {
             leaves: &crate::actions::visitors::PROTOCOL_LEAVES,
             visit_at: crate::actions::visitors::visit_raw_protocol_at,
             action: self.facts.protocol.take(),
+            visited: 0,
         };
         protocol.visit_rows_of(batch)?;
         let mut metadata = DistinctAction {
@@ -922,6 +948,7 @@ impl VersionFactsVisitor<'_> {
             leaves: &crate::actions::visitors::METADATA_LEAVES,
             visit_at: crate::actions::visitors::visit_metadata_at,
             action: self.facts.metadata.take(),
+            visited: 0,
         };
         metadata.visit_rows_of(batch)?;
         self.facts.protocol = protocol.action;

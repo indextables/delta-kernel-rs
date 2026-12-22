@@ -318,11 +318,6 @@ fn a_commit_supplies_the_action_a_v2_checkpoint_lacks(
 #[case::both(vec![], vec![], "protocol and metaData")]
 #[case::another_action_supplied(vec![], vec![vec![metadata("later")]], "protocol")]
 #[case::supplied_after_the_version(vec![metadata("base")], vec![vec![txn(1)], vec![protocol(&[])]], "protocol")]
-#[case::supplied_without_an_id(
-    vec![protocol(&["v2Checkpoint"])],
-    vec![vec![serde_json::json!({"metaData": {"id": ""}})]],
-    "metaData"
-)]
 fn a_v2_checkpoint_action_nothing_supplies_is_refused(
     #[case] checkpoint: Vec<serde_json::Value>,
     #[case] commits: Vec<Vec<serde_json::Value>>,
@@ -345,6 +340,27 @@ fn a_v2_checkpoint_action_nothing_supplies_is_refused(
         }
         other => panic!("{other:?}"),
     }
+}
+
+// @spec CORE-SRD-DLT-5308
+#[test]
+fn a_v2_checkpoint_cannot_use_a_commit_action_with_an_empty_id() {
+    let table = v2_log(
+        &[protocol(&["v2Checkpoint"])],
+        &[vec![serde_json::json!({"metaData": {"id": ""}})]],
+    );
+    let (engine, reads) = table.engine();
+    let result = replay_log_state(
+        &engine,
+        &table.files(),
+        6,
+        LogStateSelection::ReaderProtocol,
+    );
+    assert!(
+        matches!(result, Err(KernelError::MissingMetadata)),
+        "{result:?}"
+    );
+    assert_eq!(*reads.lock().unwrap(), names(&[6]));
 }
 
 #[rstest]
@@ -383,6 +399,138 @@ fn a_protocol_without_a_reader_version_does_not_fall_back_to_an_older_one() {
         "{result:?}"
     );
     assert_eq!(*reads.lock().unwrap(), names(&[1]));
+}
+
+const SELECTIONS: [LogStateSelection; 3] = [
+    LogStateSelection::ReaderProtocol,
+    LogStateSelection::MetadataId,
+    LogStateSelection::ReaderProtocolAndMetadataId,
+];
+
+/// Two actions of one kind that differ in a fact replay returns, or in one it does not.
+fn different_actions(kind: &str, in_a_returned_fact: bool) -> [serde_json::Value; 2] {
+    let (mut first, mut second) = match kind {
+        "protocol" => (protocol(&["v2Checkpoint"]), protocol(&["v2Checkpoint"])),
+        _ => (metadata("a"), metadata("a")),
+    };
+    match (kind, in_a_returned_fact) {
+        ("protocol", true) => second = protocol(&["deletionVectors", "v2Checkpoint"]),
+        ("protocol", false) => second[kind]["writerFeatures"] = serde_json::json!([]),
+        (_, true) => second = metadata("b"),
+        _ => first[kind]["schemaString"] = "{\"type\":\"struct\",\"fields\":[{}]}".into(),
+    }
+    [first, second]
+}
+
+/// A V2 checkpoint at 5 lacking `kind`, and commits 6 and 7. The one at `version` holds `lines`.
+fn log_supplied_at(kind: &str, version: Version, lines: Vec<serde_json::Value>) -> Table {
+    let kept = match kind {
+        "protocol" => metadata("base"),
+        _ => protocol(&["v2Checkpoint"]),
+    };
+    let mut commits = vec![vec![txn(1)], vec![txn(2)]];
+    commits[version as usize - 6] = lines;
+    v2_log(&[kept], &commits)
+}
+
+// Every selection reads the supplying commit, at the target version or below it.
+// @spec CORE-SRD-DLT-5306
+#[rstest]
+fn two_different_actions_in_a_supplying_commit_are_refused(
+    #[values("protocol", "metaData")] kind: &str,
+    #[values(6, 7)] version: Version,
+    #[values(true, false)] in_a_returned_fact: bool,
+    #[values(0, 3_000)] lines_between: usize,
+) {
+    let [first, second] = different_actions(kind, in_a_returned_fact);
+    let mut lines = vec![first.clone()];
+    lines.extend((0..lines_between as u64).map(txn));
+    lines.push(second);
+    let table = log_supplied_at(kind, version, lines);
+    let repeated = log_supplied_at(kind, version, vec![first.clone(), first]);
+    for selection in SELECTIONS {
+        let (engine, _) = table.engine();
+        let result = replay_log_state(&engine, &table.files(), 7, selection);
+        if in_a_returned_fact {
+            let error = result.expect_err("two different actions").to_string();
+            let expected = format!("two different {kind} actions at version {version}");
+            assert!(error.contains(&expected), "{selection:?}: {error}");
+        } else {
+            // Replay does not read the field that differs, and either action gives its answer.
+            result.unwrap();
+        }
+
+        // The same action twice is one action.
+        let (engine, _) = repeated.engine();
+        replay_log_state(&engine, &repeated.files(), 7, selection).unwrap();
+    }
+}
+
+// @spec CORE-SRD-DLT-5308
+#[rstest]
+#[case::protocol_empty("protocol", serde_json::json!({}))]
+#[case::protocol_without_a_reader_version("protocol", serde_json::json!({"minWriterVersion": 7}))]
+#[case::metadata_empty("metaData", serde_json::json!({}))]
+#[case::metadata_without_an_id("metaData", serde_json::json!({"configuration": {}}))]
+#[case::metadata_with_an_empty_id("metaData", serde_json::json!({"id": ""}))]
+fn a_damaged_newest_action_is_refused_whatever_the_selection(
+    #[case] kind: &str,
+    #[case] damaged: serde_json::Value,
+    #[values(7, 8)] upto: Version,
+    #[values(true, false)] checkpoint_holds_it: bool,
+) {
+    let line = serde_json::json!({ kind: damaged });
+    let [valid, _] = different_actions(kind, true);
+    let mut checkpoint = vec![protocol(&["v2Checkpoint"]), metadata("base")];
+    if !checkpoint_holds_it {
+        checkpoint.remove(usize::from(kind != "protocol"));
+    }
+    // An older commit holds a good action, which must not stand in for the damaged one.
+    let commits = vec![vec![valid.clone()], vec![line.clone()], vec![txn(1)]];
+    let table = v2_log(&checkpoint, &commits);
+    let superseded = v2_log(&checkpoint, &[vec![line.clone()], vec![valid.clone()]]);
+    let beside_a_good_one = v2_log(&checkpoint, &[vec![valid, line]]);
+    for selection in SELECTIONS {
+        let (engine, _) = table.engine();
+        let result = replay_log_state(&engine, &table.files(), upto, selection);
+        let refused = match kind {
+            "protocol" => matches!(result, Err(KernelError::MissingProtocol)),
+            _ => matches!(result, Err(KernelError::MissingMetadata)),
+        };
+        assert!(refused, "{selection:?}: {result:?}");
+
+        // A newer good action decides, so the damaged one below it does not matter.
+        let (engine, _) = superseded.engine();
+        replay_log_state(&engine, &superseded.files(), 7, selection).unwrap();
+
+        let (engine, _) = beside_a_good_one.engine();
+        let result = replay_log_state(&engine, &beside_a_good_one.files(), 6, selection);
+        let error = result.expect_err("two different actions").to_string();
+        assert!(error.contains("two different"), "{selection:?}: {error}");
+    }
+}
+
+// @spec CORE-SRD-DLT-5306
+#[test]
+fn a_checkpoint_batch_with_two_different_selected_actions_is_refused() {
+    for kind in ["protocol", "metaData"] {
+        let mut actions = different_actions(kind, true).to_vec();
+        actions.push(match kind {
+            "protocol" => metadata("base"),
+            _ => protocol(&["v2Checkpoint"]),
+        });
+        let table = v2_log(&actions, &[]);
+        let (engine, _) = table.engine();
+        let selection = LogStateSelection::ReaderProtocolAndMetadataId;
+        let error = replay_log_state(&engine, &table.files(), 5, selection)
+            .expect_err("two different actions")
+            .to_string();
+        assert!(
+            error.contains(&format!("two different {kind} actions")),
+            "{error}"
+        );
+        assert!(error.contains(V2_NAME), "{error}");
+    }
 }
 
 /// Serves a classic-named checkpoint a row group at a time and records each group's projection.

@@ -3,17 +3,19 @@
 //! A reader-feature check needs only the latest `minReaderVersion` and `readerFeatures`, and a
 //! table-identity check only the latest `metaData.id`. [`replay_log_state`] answers those questions
 //! without a full protocol and metadata replay: it reads one file at a time, newest commit first,
-//! projects only the selected leaves, drops each from the projection once answered, and stops as
-//! soon as the selection is complete. In a commit it also notes whether the action left out of the
-//! selection is there, since a V2 checkpoint below that commit then need not hold it.
+//! and stops as soon as the selection is complete. Of a checkpoint it projects only the leaves
+//! still needed. Of a commit it projects the same few leaves whatever the selection: a
+//! contradictory or damaged action is refused even if it was not asked for, and a V2 checkpoint
+//! below the commit need not hold an action the commit holds.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use crate::actions::{METADATA_NAME, PROTOCOL_NAME, RawReaderProtocol};
-use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
+use crate::engine_data::{GetData, RowVisitor as _, TypedGetData as _};
 use crate::log_discovery::CompactDiscoveredLog;
 use crate::log_file::{LogFile, LogFileKind, LogFileSet};
+use crate::log_file_actions::DistinctAction;
 use crate::schema::{
     ArrayType, ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType,
 };
@@ -53,23 +55,29 @@ pub struct SelectedLogState {
 
 /// Replays `files` through version `upto` for `selection`.
 ///
-/// Commits after the checkpoint are read newest first, each projecting only the leaves still
-/// unanswered, until the selection is complete; then the checkpoint, whose batches are consumed
-/// until it is. A V2 checkpoint must contain the protocol and metadata actions that no replayed
-/// commit holds in its top-level file. Sidecars are never read. JSON files are read through the
-/// engine's [`JsonHandler::read_json_log_files`], a commit at the
+/// Commits after the checkpoint are read newest first, each to its end, until the selection is
+/// complete; then the checkpoint, projecting only the leaves still needed, whose batches are
+/// consumed until it is. A V2 checkpoint must contain the protocol and metadata actions that no
+/// replayed commit holds in its top-level file. Sidecars are never read. JSON files are read
+/// through the engine's [`JsonHandler::read_json_log_files`], a commit at the
 /// length its [`LogFile`] carries, or by the engine's rule for an unknown length.
 ///
 /// The reader facts are returned as written, not validated, so a caller can apply its own
 /// refusals before kernel's ([`RawReaderProtocol::validate`]); no writer field is read.
 ///
+/// Two actions of one kind in a commit are different when a reader fact or the id differs. The
+/// other fields are not read, and cannot change an answer.
+///
 /// # Errors
 ///
 /// Returns [`KernelError::MissingProtocol`] or [`KernelError::MissingMetadata`] if the files do
-/// not answer the selection, [`KernelError::InvalidCheckpoint`] if a V2 checkpoint lacks a
-/// protocol or metadata action that no replayed commit holds, and the engine's errors.
+/// not answer the selection, or if the newest such action in the commits read, selected or not,
+/// lacks its reader version or its id; an error naming the version if a commit read holds two
+/// different actions of one kind; [`KernelError::InvalidCheckpoint`] if a V2 checkpoint lacks a
+/// protocol or metadata action that no replayed commit holds; and the engine's errors.
 ///
 /// [`JsonHandler::read_json_log_files`]: crate::JsonHandler::read_json_log_files
+// @spec CORE-SRD-DLT-5303, CORE-SRD-DLT-5305, CORE-SRD-DLT-5306, CORE-SRD-DLT-5308
 pub fn replay_log_state(
     engine: &dyn Engine,
     files: &LogFileSet,
@@ -95,6 +103,7 @@ pub fn replay_log_state(
 
 impl CompactDiscoveredLog {
     /// Replays selected state, resolving the next location only when replay needs its file.
+    // @spec CORE-SRD-DLT-5303, CORE-SRD-DLT-5305, CORE-SRD-DLT-5306, CORE-SRD-DLT-5308
     pub fn replay(
         &self,
         engine: &dyn Engine,
@@ -197,8 +206,8 @@ fn metadata_field() -> StructField {
 struct Replay {
     want_protocol: bool,
     want_metadata_id: bool,
-    /// Whether a replayed commit holds a usable protocol or metadata action, selected or not. A
-    /// V2 checkpoint below those commits need not hold it.
+    /// Whether a replayed commit holds a protocol or metadata action, selected or not. A V2
+    /// checkpoint below those commits need not hold it.
     commits_hold_protocol: bool,
     commits_hold_metadata: bool,
     found: SelectedLogState,
@@ -229,19 +238,6 @@ impl Replay {
         fields
     }
 
-    /// The unanswered leaves, and the leaves of an action the selection leaves out until a commit
-    /// is known to hold it.
-    fn commit_schema(&self) -> SchemaRef {
-        let mut fields = self.fields();
-        if !self.want_protocol && !self.commits_hold_protocol {
-            fields.push(protocol_field(true));
-        }
-        if !self.want_metadata_id && !self.commits_hold_metadata {
-            fields.push(metadata_field());
-        }
-        std::sync::Arc::new(StructType::new_unchecked(fields))
-    }
-
     fn batches(
         &self,
         engine: &dyn Engine,
@@ -264,23 +260,29 @@ impl Replay {
             .read_parquet_files(&[meta], schema, None)
     }
 
-    /// Reads one commit until the selection is complete.
+    /// Reads one commit to its end and takes from it each action no newer commit holds.
     fn read(&mut self, engine: &dyn Engine, file: &LogFile) -> KernelResult<()> {
-        let schema = self.commit_schema();
-        let has = |name| schema.field(name).is_some();
-        let (reads_protocol, reads_metadata) = (has(PROTOCOL_NAME), has(METADATA_NAME));
-        for batch in self.batches(engine, file, schema.clone())? {
+        static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+            let fields = [protocol_field(true), metadata_field()];
+            std::sync::Arc::new(StructType::new_unchecked(fields))
+        });
+        let version = file.version();
+        let mut protocols = reader_protocols(version);
+        let mut ids = metadata_ids(version);
+        for batch in self.batches(engine, file, SCHEMA.clone())? {
             let batch = batch?;
-            self.visit(file.version(), batch.as_ref())?;
-            if reads_protocol && !self.commits_hold_protocol {
-                self.commits_hold_protocol = ReaderProtocolVisitor::find(batch.as_ref())?.is_some();
-            }
-            if reads_metadata && !self.commits_hold_metadata {
-                self.commits_hold_metadata = MetadataIdVisitor::find(batch.as_ref())?.is_some();
-            }
-            if self.complete() {
-                break;
-            }
+            visit_actions(&mut protocols, batch.as_ref())?;
+            visit_actions(&mut ids, batch.as_ref())?;
+        }
+        if let Some(action) = protocols.action.filter(|_| !self.commits_hold_protocol) {
+            let protocol = action.checked()?;
+            self.commits_hold_protocol = true;
+            self.found.reader_protocol = self.want_protocol.then_some((version, protocol));
+        }
+        if let Some(action) = ids.action.filter(|_| !self.commits_hold_metadata) {
+            let id = action.checked()?;
+            self.commits_hold_metadata = true;
+            self.found.metadata_id = self.want_metadata_id.then_some((version, id));
         }
         Ok(())
     }
@@ -355,19 +357,19 @@ impl Replay {
         Ok(())
     }
 
-    fn visit(&mut self, version: Version, batch: &dyn EngineData) -> KernelResult<()> {
+    fn visit_checkpoint(&mut self, version: Version, batch: &dyn EngineData) -> KernelResult<()> {
         if self.needs_protocol() {
-            if let Some(protocol) = ReaderProtocolVisitor::find(batch)? {
-                self.found.reader_protocol = Some((version, protocol));
-            } else if batch.has_top_level_value(PROTOCOL_NAME) == Some(true) {
-                return Err(KernelError::MissingProtocol);
+            let mut protocols = reader_protocols(version);
+            visit_actions(&mut protocols, batch)?;
+            if let Some(action) = protocols.action {
+                self.found.reader_protocol = Some((version, action.checked()?));
             }
         }
         if self.needs_id() {
-            if let Some(id) = MetadataIdVisitor::find(batch)? {
-                self.found.metadata_id = Some((version, id));
-            } else if batch.has_top_level_value(METADATA_NAME) == Some(true) {
-                return Err(KernelError::MissingMetadata);
+            let mut ids = metadata_ids(version);
+            visit_actions(&mut ids, batch)?;
+            if let Some(action) = ids.action {
+                self.found.metadata_id = Some((version, action.checked()?));
             }
         }
         Ok(())
@@ -443,7 +445,7 @@ impl CheckpointChecks {
             }
         }
         replay
-            .visit(file.version(), batch)
+            .visit_checkpoint(file.version(), batch)
             .map_err(|error| {
                 KernelError::InvalidCheckpoint(format!("checkpoint {}: {error}", file.location()))
             })
@@ -454,90 +456,104 @@ fn has_checkpoint_action(batch: &dyn EngineData, name: &str) -> bool {
     batch.has_top_level_value(name).unwrap_or(false)
 }
 
-#[derive(Default)]
-struct ReaderProtocolVisitor {
-    found: Option<RawReaderProtocol>,
+/// A `protocol` action's reader facts as recorded; a damaged action may lack any of them.
+#[derive(Default, PartialEq)]
+struct RecordedProtocol {
+    min_reader_version: Option<i32>,
+    reader_features: Option<Vec<String>>,
 }
 
-impl ReaderProtocolVisitor {
-    /// The first protocol of `batch` with a reader version.
-    fn find(batch: &dyn EngineData) -> KernelResult<Option<RawReaderProtocol>> {
-        let mut visitor = Self::default();
-        visitor.visit_rows_of(batch)?;
-        Ok(visitor.found)
+impl RecordedProtocol {
+    fn checked(self) -> KernelResult<RawReaderProtocol> {
+        Ok(RawReaderProtocol {
+            min_reader_version: self
+                .min_reader_version
+                .ok_or(KernelError::MissingProtocol)?,
+            reader_features: self.reader_features,
+        })
     }
 }
 
-impl RowVisitor for ReaderProtocolVisitor {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        static LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
-            (
-                vec![
-                    ColumnName::new([PROTOCOL_NAME, "minReaderVersion"]),
-                    ColumnName::new([PROTOCOL_NAME, "readerFeatures"]),
-                ],
-                vec![
-                    DataType::INTEGER,
-                    ArrayType::new(DataType::STRING, false).into(),
-                ],
-            )
-                .into()
-        });
-        LEAVES.as_ref()
-    }
+/// A `metaData` action's id as recorded, empty if the action has none.
+#[derive(Default, PartialEq)]
+struct RecordedId(String);
 
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        for row in 0..row_count {
-            let Some(version) = getters[0].get_int(row, "protocol.minReaderVersion")? else {
-                continue;
-            };
-            let features: Option<Vec<String>> =
-                getters[1].get_opt(row, "protocol.readerFeatures")?;
-            self.found = Some(RawReaderProtocol {
-                min_reader_version: version,
-                reader_features: features,
-            });
-            break;
+impl RecordedId {
+    fn checked(self) -> KernelResult<String> {
+        match self.0.is_empty() {
+            true => Err(KernelError::MissingMetadata),
+            false => Ok(self.0),
         }
-        Ok(())
     }
 }
 
-#[derive(Default)]
-struct MetadataIdVisitor {
-    found: Option<String>,
+/// Collects the `protocol` actions of one log file, refusing two different ones.
+fn reader_protocols(version: Version) -> DistinctAction<RecordedProtocol> {
+    static LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+        (
+            vec![
+                ColumnName::new([PROTOCOL_NAME, "minReaderVersion"]),
+                ColumnName::new([PROTOCOL_NAME, "readerFeatures"]),
+            ],
+            vec![
+                DataType::INTEGER,
+                ArrayType::new(DataType::STRING, false).into(),
+            ],
+        )
+            .into()
+    });
+    fn visit_at<'a>(
+        row: usize,
+        getters: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<Option<RecordedProtocol>> {
+        let protocol = RecordedProtocol {
+            min_reader_version: getters[0].get_opt(row, "protocol.minReaderVersion")?,
+            reader_features: getters[1].get_opt(row, "protocol.readerFeatures")?,
+        };
+        Ok((protocol != RecordedProtocol::default()).then_some(protocol))
+    }
+    DistinctAction::new(PROTOCOL_NAME, version, &LEAVES, visit_at)
 }
 
-impl MetadataIdVisitor {
-    /// The first metadata id of `batch`, unless it is empty.
-    fn find(batch: &dyn EngineData) -> KernelResult<Option<String>> {
-        let mut visitor = Self::default();
-        visitor.visit_rows_of(batch)?;
-        Ok(visitor.found.filter(|id| !id.is_empty()))
+/// Collects the `metaData` ids of one log file, refusing two different ones.
+fn metadata_ids(version: Version) -> DistinctAction<RecordedId> {
+    static LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+        (
+            vec![ColumnName::new([METADATA_NAME, "id"])],
+            vec![DataType::STRING],
+        )
+            .into()
+    });
+    fn visit_at<'a>(
+        row: usize,
+        getters: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<Option<RecordedId>> {
+        let id: Option<String> = getters[0].get_opt(row, "metaData.id")?;
+        Ok(id.map(RecordedId))
     }
+    DistinctAction::new(METADATA_NAME, version, &LEAVES, visit_at)
 }
 
-impl RowVisitor for MetadataIdVisitor {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        static LEAVES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
-            (
-                vec![ColumnName::new([METADATA_NAME, "id"])],
-                vec![DataType::STRING],
-            )
-                .into()
-        });
-        LEAVES.as_ref()
+/// Visits the actions of one kind in `batch`. An action whose projected leaves are all null shows
+/// only in the engine's count of the actions, and is recorded as holding nothing.
+fn visit_actions<T: PartialEq + Default>(
+    actions: &mut DistinctAction<T>,
+    batch: &dyn EngineData,
+) -> KernelResult<()> {
+    let count = batch.top_level_value_count(actions.kind);
+    if count == Some(0) {
+        return Ok(());
     }
-
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        for row in 0..row_count {
-            if let Some(id) = getters[0].get_str(row, "metaData.id")? {
-                self.found = Some(id.to_string());
-                break;
-            }
-        }
-        Ok(())
+    actions.visited = 0;
+    actions.visit_rows_of(batch)?;
+    let missing = count.map_or_else(
+        || actions.visited == 0 && has_checkpoint_action(batch, actions.kind),
+        |count| count > actions.visited,
+    );
+    if missing {
+        actions.push(T::default())?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
