@@ -4,7 +4,8 @@
 //! table-identity check only the latest `metaData.id`. [`replay_log_state`] answers those questions
 //! without a full protocol and metadata replay: it reads one file at a time, newest commit first,
 //! projects only the selected leaves, drops each from the projection once answered, and stops as
-//! soon as the selection is complete.
+//! soon as the selection is complete. In a commit it also notes whether the action left out of the
+//! selection is there, since a V2 checkpoint below that commit then need not hold it.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -54,9 +55,9 @@ pub struct SelectedLogState {
 ///
 /// Commits after the checkpoint are read newest first, each projecting only the leaves still
 /// unanswered, until the selection is complete; then the checkpoint, whose batches are consumed
-/// until it is. A V2 checkpoint must contain protocol and metadata actions in its top-level
-/// file. Sidecars are never read. JSON files are read through the engine's
-/// [`JsonHandler::read_json_log_files`], a commit at the
+/// until it is. A V2 checkpoint must contain the protocol and metadata actions that no replayed
+/// commit holds in its top-level file. Sidecars are never read. JSON files are read through the
+/// engine's [`JsonHandler::read_json_log_files`], a commit at the
 /// length its [`LogFile`] carries, or by the engine's rule for an unknown length.
 ///
 /// The reader facts are returned as written, not validated, so a caller can apply its own
@@ -65,7 +66,8 @@ pub struct SelectedLogState {
 /// # Errors
 ///
 /// Returns [`KernelError::MissingProtocol`] or [`KernelError::MissingMetadata`] if the files do
-/// not answer the selection, and the engine's errors.
+/// not answer the selection, [`KernelError::InvalidCheckpoint`] if a V2 checkpoint lacks a
+/// protocol or metadata action that no replayed commit holds, and the engine's errors.
 ///
 /// [`JsonHandler::read_json_log_files`]: crate::JsonHandler::read_json_log_files
 pub fn replay_log_state(
@@ -118,6 +120,8 @@ fn replay_files<'a>(
     let mut state = Replay {
         want_protocol: selection.protocol(),
         want_metadata_id: selection.metadata_id(),
+        commits_hold_protocol: false,
+        commits_hold_metadata: false,
         found: SelectedLogState {
             reader_protocol: None,
             metadata_id: None,
@@ -193,6 +197,10 @@ fn metadata_field() -> StructField {
 struct Replay {
     want_protocol: bool,
     want_metadata_id: bool,
+    /// Whether a replayed commit holds a usable protocol or metadata action, selected or not. A
+    /// V2 checkpoint below those commits need not hold it.
+    commits_hold_protocol: bool,
+    commits_hold_metadata: bool,
     found: SelectedLogState,
 }
 
@@ -221,8 +229,17 @@ impl Replay {
         fields
     }
 
-    fn schema(&self) -> SchemaRef {
-        std::sync::Arc::new(StructType::new_unchecked(self.fields()))
+    /// The unanswered leaves, and the leaves of an action the selection leaves out until a commit
+    /// is known to hold it.
+    fn commit_schema(&self) -> SchemaRef {
+        let mut fields = self.fields();
+        if !self.want_protocol && !self.commits_hold_protocol {
+            fields.push(protocol_field(true));
+        }
+        if !self.want_metadata_id && !self.commits_hold_metadata {
+            fields.push(metadata_field());
+        }
+        std::sync::Arc::new(StructType::new_unchecked(fields))
     }
 
     fn batches(
@@ -247,11 +264,20 @@ impl Replay {
             .read_parquet_files(&[meta], schema, None)
     }
 
-    /// Reads one commit or sidecar until the selection is complete.
+    /// Reads one commit until the selection is complete.
     fn read(&mut self, engine: &dyn Engine, file: &LogFile) -> KernelResult<()> {
-        let schema = self.schema();
-        for batch in self.batches(engine, file, schema)? {
-            self.visit(file.version(), batch?.as_ref())?;
+        let schema = self.commit_schema();
+        let has = |name| schema.field(name).is_some();
+        let (reads_protocol, reads_metadata) = (has(PROTOCOL_NAME), has(METADATA_NAME));
+        for batch in self.batches(engine, file, schema.clone())? {
+            let batch = batch?;
+            self.visit(file.version(), batch.as_ref())?;
+            if reads_protocol && !self.commits_hold_protocol {
+                self.commits_hold_protocol = ReaderProtocolVisitor::find(batch.as_ref())?.is_some();
+            }
+            if reads_metadata && !self.commits_hold_metadata {
+                self.commits_hold_metadata = MetadataIdVisitor::find(batch.as_ref())?.is_some();
+            }
             if self.complete() {
                 break;
             }
@@ -268,8 +294,8 @@ impl Replay {
         };
         let mut checks = CheckpointChecks {
             v2,
-            protocol_present: false,
-            metadata_present: false,
+            protocol_settled: self.commits_hold_protocol,
+            metadata_settled: self.commits_hold_metadata,
         };
         let parquet = if file.location().path().ends_with(".parquet") {
             Some(match file.to_file_meta() {
@@ -313,12 +339,11 @@ impl Replay {
                 }
             }
         }
-        if checks.v2 == Some(true) && (!checks.protocol_present || !checks.metadata_present) {
-            let missing = match (checks.protocol_present, checks.metadata_present) {
+        if checks.v2 == Some(true) && !checks.settled() {
+            let missing = match (checks.protocol_settled, checks.metadata_settled) {
                 (false, false) => "protocol and metaData",
                 (false, true) => "protocol",
-                (true, false) => "metaData",
-                (true, true) => unreachable!(),
+                _ => "metaData",
             };
             return Err(KernelError::InvalidCheckpoint(format!(
                 "V2 checkpoint {} is missing {missing}",
@@ -330,18 +355,14 @@ impl Replay {
 
     fn visit(&mut self, version: Version, batch: &dyn EngineData) -> KernelResult<()> {
         if self.needs_protocol() {
-            let mut visitor = ReaderProtocolVisitor::default();
-            visitor.visit_rows_of(batch)?;
-            if let Some(protocol) = visitor.found {
+            if let Some(protocol) = ReaderProtocolVisitor::find(batch)? {
                 self.found.reader_protocol = Some((version, protocol));
             } else if batch.has_top_level_value(PROTOCOL_NAME) == Some(true) {
                 return Err(KernelError::MissingProtocol);
             }
         }
         if self.needs_id() {
-            let mut visitor = MetadataIdVisitor::default();
-            visitor.visit_rows_of(batch)?;
-            if let Some(id) = visitor.found.filter(|id| !id.is_empty()) {
+            if let Some(id) = MetadataIdVisitor::find(batch)? {
                 self.found.metadata_id = Some((version, id));
             } else if batch.has_top_level_value(METADATA_NAME) == Some(true) {
                 return Err(KernelError::MissingMetadata);
@@ -351,31 +372,31 @@ impl Replay {
     }
 }
 
-/// Checkpoint validation is independent of the effective action for the requested version.
-/// A commit can answer a selection but cannot supply a required action of an older V2 file.
+/// The actions a V2 checkpoint must hold. An action is settled once a commit after the checkpoint
+/// or the checkpoint itself is seen to hold it: the commit's is the effective one in any case.
 struct CheckpointChecks {
     v2: Option<bool>,
-    protocol_present: bool,
-    metadata_present: bool,
+    protocol_settled: bool,
+    metadata_settled: bool,
 }
 
 impl CheckpointChecks {
+    fn settled(&self) -> bool {
+        self.protocol_settled && self.metadata_settled
+    }
+
+    /// With both actions settled, the checkpoint's type no longer matters.
     fn finished(&self, replay: &Replay) -> bool {
-        replay.complete()
-            && match self.v2 {
-                None => false,
-                Some(false) => true,
-                Some(true) => self.protocol_present && self.metadata_present,
-            }
+        replay.complete() && (self.v2 == Some(false) || self.settled())
     }
 
     fn projection(&self, replay: &Replay) -> SchemaRef {
         let mut fields = replay.fields();
         if self.v2 != Some(false) {
-            if !self.protocol_present && !replay.needs_protocol() {
+            if !self.protocol_settled && !replay.needs_protocol() {
                 fields.push(protocol_field(false));
             }
-            if !self.metadata_present && !replay.needs_id() {
+            if !self.metadata_settled && !replay.needs_id() {
                 fields.push(metadata_field());
             }
         }
@@ -399,11 +420,11 @@ impl CheckpointChecks {
             self.v2 = Some(true);
         }
         if self.v2 != Some(false) {
-            if !self.protocol_present && projection.field(PROTOCOL_NAME).is_some() {
-                self.protocol_present = has_checkpoint_action(batch, PROTOCOL_NAME);
+            if !self.protocol_settled && projection.field(PROTOCOL_NAME).is_some() {
+                self.protocol_settled = has_checkpoint_action(batch, PROTOCOL_NAME);
             }
-            if !self.metadata_present && projection.field(METADATA_NAME).is_some() {
-                self.metadata_present = has_checkpoint_action(batch, METADATA_NAME);
+            if !self.metadata_settled && projection.field(METADATA_NAME).is_some() {
+                self.metadata_settled = has_checkpoint_action(batch, METADATA_NAME);
             }
         }
         replay.visit(file.version(), batch).map_err(|error| {
@@ -419,6 +440,15 @@ fn has_checkpoint_action(batch: &dyn EngineData, name: &str) -> bool {
 #[derive(Default)]
 struct ReaderProtocolVisitor {
     found: Option<RawReaderProtocol>,
+}
+
+impl ReaderProtocolVisitor {
+    /// The first protocol of `batch` with a reader version.
+    fn find(batch: &dyn EngineData) -> KernelResult<Option<RawReaderProtocol>> {
+        let mut visitor = Self::default();
+        visitor.visit_rows_of(batch)?;
+        Ok(visitor.found)
+    }
 }
 
 impl RowVisitor for ReaderProtocolVisitor {
@@ -459,6 +489,15 @@ impl RowVisitor for ReaderProtocolVisitor {
 #[derive(Default)]
 struct MetadataIdVisitor {
     found: Option<String>,
+}
+
+impl MetadataIdVisitor {
+    /// The first metadata id of `batch`, unless it is empty.
+    fn find(batch: &dyn EngineData) -> KernelResult<Option<String>> {
+        let mut visitor = Self::default();
+        visitor.visit_rows_of(batch)?;
+        Ok(visitor.found.filter(|id| !id.is_empty()))
+    }
 }
 
 impl RowVisitor for MetadataIdVisitor {

@@ -59,6 +59,7 @@ impl JsonHandler for Reads {
 struct Table {
     store: Arc<DynObjectStore>,
     root: TableRoot,
+    checkpoint: Option<LogFile>,
     commits: Vec<LogFile>,
 }
 
@@ -67,24 +68,24 @@ impl Table {
         Self {
             store: Arc::new(InMemory::new()),
             root: TableRoot::caller_validated(Url::parse("memory:///t/").unwrap()).unwrap(),
+            checkpoint: None,
             commits: vec![],
         }
     }
 
-    fn commit(&mut self, lines: &[serde_json::Value]) -> &mut Self {
-        let version = self.commits.len() as Version;
+    fn put(&self, name: &str, lines: &[serde_json::Value]) -> LogFile {
         let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
         let size = body.len() as u64;
-        let path = ObjectPath::from(format!("t/_delta_log/{version:020}.json"));
+        let path = ObjectPath::from(format!("t/_delta_log/{name}"));
         futures::executor::block_on(self.store.put(&path, Bytes::from(body).into())).unwrap();
-        let url = self
-            .root
-            .log_root()
-            .unwrap()
-            .join(&format!("{version:020}.json"))
-            .unwrap();
-        self.commits
-            .push(LogFile::try_new(url, Some(size)).unwrap());
+        let url = self.root.log_root().unwrap().join(name).unwrap();
+        LogFile::try_new(url, Some(size)).unwrap()
+    }
+
+    fn commit(&mut self, lines: &[serde_json::Value]) -> &mut Self {
+        let version = self.commits.len() as Version;
+        let file = self.put(&format!("{version:020}.json"), lines);
+        self.commits.push(file);
         self
     }
 
@@ -102,7 +103,11 @@ impl Table {
     }
 
     fn files(&self) -> LogFileSet {
-        LogFileSet::try_new(vec![], self.commits.clone()).unwrap()
+        LogFileSet::try_new(
+            self.checkpoint.iter().cloned().collect(),
+            self.commits.clone(),
+        )
+        .unwrap()
     }
 }
 
@@ -251,4 +256,93 @@ fn replay_reads_the_checkpoint_when_commits_do_not_answer() {
     .unwrap();
     assert_eq!(state.reader_protocol.map(|(v, _)| v), Some(2));
     assert_eq!(state.metadata_id.map(|(v, _)| v), Some(2));
+}
+
+const V2_NAME: &str = "00000000000000000005.checkpoint.37ac7d94-7f55-458d-85a4-7ac24e88ab53.json";
+
+/// A log of a V2 checkpoint at version 5 and the commits from version 6.
+fn v2_log(checkpoint: &[serde_json::Value], commits: &[Vec<serde_json::Value>]) -> Table {
+    let mut table = Table::new();
+    let mut lines = vec![serde_json::json!({"checkpointMetadata": {"version": 5, "tags": null}})];
+    lines.extend_from_slice(checkpoint);
+    table.checkpoint = Some(table.put(V2_NAME, &lines));
+    for (version, lines) in (6..).zip(commits) {
+        let file = table.put(&format!("{version:020}.json"), lines);
+        table.commits.push(file);
+    }
+    table
+}
+
+fn txn(version: u64) -> serde_json::Value {
+    serde_json::json!({"txn": {"appId": "a", "version": version}})
+}
+
+#[rstest]
+#[case::protocol_from_a_commit(vec![metadata("base")], vec![vec![protocol(&["v2Checkpoint"])], vec![txn(1)]], 6, "base", 5)]
+#[case::metadata_from_a_commit(vec![protocol(&["v2Checkpoint"])], vec![vec![txn(1)], vec![metadata("later")]], 5, "later", 7)]
+fn a_commit_supplies_the_action_a_v2_checkpoint_lacks(
+    #[case] checkpoint: Vec<serde_json::Value>,
+    #[case] commits: Vec<Vec<serde_json::Value>>,
+    #[case] protocol_version: Version,
+    #[case] id: &str,
+    #[case] id_version: Version,
+    #[values(
+        LogStateSelection::ReaderProtocol,
+        LogStateSelection::MetadataId,
+        LogStateSelection::ReaderProtocolAndMetadataId
+    )]
+    selection: LogStateSelection,
+) {
+    let table = v2_log(&checkpoint, &commits);
+    let (engine, reads) = table.engine();
+    let state = replay_log_state(&engine, &table.files(), 7, selection).unwrap();
+    assert_eq!(
+        state.reader_protocol.map(|(version, _)| version),
+        selection.protocol().then_some(protocol_version)
+    );
+    assert_eq!(
+        state.metadata_id,
+        selection
+            .metadata_id()
+            .then(|| (id_version, id.to_string()))
+    );
+    // Each file is read at most once, newest first, as with a complete checkpoint.
+    let order = [names(&[7, 6]), vec![V2_NAME.to_string()]].concat();
+    let reads = reads.lock().unwrap();
+    assert_eq!(*reads, order[..reads.len()]);
+}
+
+#[rstest]
+#[case::protocol(vec![metadata("base")], vec![], "protocol")]
+#[case::metadata(vec![protocol(&["v2Checkpoint"])], vec![], "metaData")]
+#[case::both(vec![], vec![], "protocol and metaData")]
+#[case::another_action_supplied(vec![], vec![vec![metadata("later")]], "protocol")]
+#[case::supplied_after_the_version(vec![metadata("base")], vec![vec![txn(1)], vec![protocol(&[])]], "protocol")]
+#[case::supplied_without_an_id(
+    vec![protocol(&["v2Checkpoint"])],
+    vec![vec![serde_json::json!({"metaData": {"id": ""}})]],
+    "metaData"
+)]
+fn a_v2_checkpoint_action_nothing_supplies_is_refused(
+    #[case] checkpoint: Vec<serde_json::Value>,
+    #[case] commits: Vec<Vec<serde_json::Value>>,
+    #[case] missing: &str,
+) {
+    let table = v2_log(&checkpoint, &commits);
+    let (engine, _) = table.engine();
+    // Each case reaches the checkpoint: the selection needs the action that is missing, or for
+    // the metadata case the protocol the checkpoint holds.
+    let result = replay_log_state(
+        &engine,
+        &table.files(),
+        6,
+        LogStateSelection::ReaderProtocol,
+    );
+    match result {
+        Err(KernelError::InvalidCheckpoint(text)) => {
+            assert!(text.contains(V2_NAME), "{text}");
+            assert!(text.ends_with(&format!("is missing {missing}")), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
