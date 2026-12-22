@@ -466,3 +466,74 @@ fn two_different_actions_of_one_kind_in_a_commit_are_refused(
     let (_, facts, _) = collect(read);
     assert_eq!(facts.len(), 1);
 }
+
+/// Enough other actions that the ones around them arrive in different batches.
+const LINES_BETWEEN: usize = 3_000;
+
+// @spec CORE-DKE-KRN-019
+#[rstest]
+#[case::metadata(
+    "metaData",
+    serde_json::json!({"metaData": {"id": "a", "format": {"provider": "parquet", "options": {}}, "schemaString": "{\"type\":\"struct\",\"fields\":[]}", "partitionColumns": [], "configuration": {}}}),
+    serde_json::json!({"metaData": {"id": "b", "format": {"provider": "parquet", "options": {}}, "schemaString": "{\"type\":\"struct\",\"fields\":[]}", "partitionColumns": [], "configuration": {}}})
+)]
+#[case::protocol(
+    "protocol",
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 3}})
+)]
+fn commit_discovery_refuses_contradictory_actions_across_batches(
+    #[case] kind: &str,
+    #[case] first: serde_json::Value,
+    #[case] second: serde_json::Value,
+) {
+    let table = Memory::new();
+    let reader = LogFileActionReader::new(&table.root, ActionSelection::default());
+    let commit = |last: &serde_json::Value| {
+        let mut lines = vec![first.clone()];
+        lines.extend(std::iter::repeat_n(
+            serde_json::json!({"commitInfo": {}}),
+            LINES_BETWEEN,
+        ));
+        lines.push(last.clone());
+        table.commit(1, &lines)
+    };
+    let error = reader
+        .discover_commit(&table.engine(), &commit(&second))
+        .err()
+        .expect("two different actions of one kind at one version");
+    let expected = format!("two different {kind} actions at version 1");
+    assert!(error.to_string().contains(&expected), "{error}");
+
+    let facts = reader
+        .discover_commit(&table.engine(), &commit(&first))
+        .unwrap();
+    assert!(facts.version.protocol.is_some() || facts.version.metadata.is_some());
+}
+
+// @spec CORE-DKE-KRN-019
+#[test]
+fn commit_discovery_reports_action_presence_and_version_facts() {
+    let table = Memory::new();
+    let reader = LogFileActionReader::new(&table.root, ActionSelection::default());
+    let discover = |lines: &[serde_json::Value]| {
+        reader
+            .discover_commit(&table.engine(), &table.commit(4, lines))
+            .unwrap()
+    };
+
+    // The file actions are only noted: neither has the fields a read requires.
+    let facts = discover(&[
+        serde_json::json!({"commitInfo": {}}),
+        serde_json::json!({"add": {"path": "a"}}),
+        serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+    ]);
+    assert!(facts.has_add && !facts.has_remove);
+    assert_eq!(facts.version.version, 4);
+    assert_eq!(facts.version.protocol.unwrap().min_reader_version, 1);
+    assert!(facts.version.metadata.is_none());
+
+    let facts = discover(&[serde_json::json!({"remove": {"path": "a"}})]);
+    assert!(!facts.has_add && facts.has_remove);
+    assert!(facts.version.protocol.is_none() && facts.version.metadata.is_none());
+}

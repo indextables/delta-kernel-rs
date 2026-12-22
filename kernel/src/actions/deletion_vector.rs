@@ -2528,6 +2528,33 @@ mod blob_tests {
         ));
     }
 
+    // @spec CORE-DKE-KRN-016, CORE-DKE-KRN-017
+    #[rstest]
+    #[case::negative(-1, "negative", "size_in_bytes")]
+    #[case::below_the_magic(3, "at least 4 bytes", "cannot contain its magic")]
+    #[case::above_the_payload(64, "declares 64 bytes", "size mismatch")]
+    fn a_declared_size_the_payload_does_not_have_is_refused(
+        #[case] size_in_bytes: i32,
+        #[case] inline_error: &str,
+        #[case] stored_error: &str,
+    ) {
+        let mut bitmap = Vec::new();
+        RoaringTreemap::from_iter([1u64])
+            .serialize_into(&mut bitmap)
+            .unwrap();
+        let (mut stored, blob) = crafted_blob(&bitmap);
+        let mut inline = inline_descriptor(&stored, &blob);
+        assert!(inline.decode_inline().is_ok());
+        let path = Url::parse("file:///deletion_vector.bin").unwrap();
+
+        inline.size_in_bytes = size_in_bytes;
+        let error = inline.decode_inline().unwrap_err();
+        assert!(error.to_string().contains(inline_error), "{error}");
+        stored.size_in_bytes = size_in_bytes;
+        let error = stored.decode_blob(&blob, &path).unwrap_err();
+        assert!(error.to_string().contains(stored_error), "{error}");
+    }
+
     // @spec CORE-DKE-KRN-016
     #[test]
     fn inline_vector_refuses_partial_alignment_padding() {

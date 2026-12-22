@@ -896,3 +896,42 @@ impl StorageHandler for RelativeStorage {
         self.0.delete(path)
     }
 }
+
+// === Checkpoint names from the hint ===
+
+// @spec CORE-DKE-STO-013, CORE-DKE-STO-014
+#[rstest]
+#[case::classic(r#"{"version":4,"size":1}"#, Some((4, 1)))]
+#[case::multipart(r#"{"version":4,"size":1,"parts":3}"#, Some((4, 3)))]
+#[case::v2(r#"{"version":4,"size":1,"v2Checkpoint":{"path":"a.json"}}"#, Some((4, 1)))]
+#[case::damaged_optional_field(r#"{"version":4,"size":1,"checkpointSchema":7}"#, Some((4, 1)))]
+#[case::v2_written_as_an_array(r#"{"version":4,"size":1,"v2Checkpoint":["a.json",1]}"#, None)]
+#[case::above_the_version(r#"{"version":6,"size":1}"#, None)]
+#[case::no_version(r#"{"size":1}"#, None)]
+#[case::truncated(r#"{"version":4,"size":1"#, None)]
+fn projected_checkpoint_names_need_only_the_name_fields(
+    #[case] hint: &str,
+    #[case] expected: Option<(Version, usize)>,
+) {
+    let table = Table::new();
+    table.put("_last_checkpoint", hint);
+    let (engine, requests) = table.engine();
+    let names = CheckpointNames::read_projected(&table.root, engine.as_ref(), 5).unwrap();
+    assert_eq!(
+        names.map(|names| (names.version(), names.count())),
+        expected
+    );
+    assert_eq!(requests.lock().unwrap().reads, ["_last_checkpoint"]);
+}
+
+// @spec CORE-DKE-STO-013
+#[test]
+fn projected_checkpoint_names_refuse_bad_utf8_in_an_ignored_field() {
+    let table = Table::new();
+    let path = ObjectPath::from("table/_delta_log/_last_checkpoint");
+    let hint = b"{\"version\":4,\"size\":1,\"tags\":{\"k\":\"\xff\"}}".as_slice();
+    futures::executor::block_on(table.store.put(&path, Bytes::from_static(hint).into())).unwrap();
+    let (engine, _) = table.engine();
+    let names = CheckpointNames::read_projected(&table.root, engine.as_ref(), 5).unwrap();
+    assert!(names.is_none());
+}

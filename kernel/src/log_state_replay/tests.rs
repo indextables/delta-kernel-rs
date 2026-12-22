@@ -13,7 +13,7 @@ use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
 use crate::schema::SchemaRef;
 use crate::table_features::TableFeature;
 use crate::unit_test_utils::resolve_test_table_path;
-use crate::{FileMeta, JsonHandler, TableRoot};
+use crate::{FileMeta, JsonHandler, ParquetHandler, TableRoot};
 
 /// Records the JSON files read.
 struct Reads {
@@ -344,5 +344,208 @@ fn a_v2_checkpoint_action_nothing_supplies_is_refused(
             assert!(text.ends_with(&format!("is missing {missing}")), "{text}");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[rstest]
+#[case::empty(serde_json::json!({"metaData": {"id": ""}}))]
+#[case::null(serde_json::json!({"metaData": {"id": null}}))]
+#[case::absent(serde_json::json!({"metaData": {"configuration": {}}}))]
+fn metadata_without_an_id_does_not_fall_back_to_an_older_one(#[case] newest: serde_json::Value) {
+    let mut table = Table::new();
+    table
+        .commit(&[protocol(&[]), metadata("older")])
+        .commit(&[newest]);
+    let (engine, reads) = table.engine();
+    let result = replay_log_state(&engine, &table.files(), 1, LogStateSelection::MetadataId);
+    assert!(
+        matches!(result, Err(KernelError::MissingMetadata)),
+        "{result:?}"
+    );
+    assert_eq!(*reads.lock().unwrap(), names(&[1]));
+}
+
+#[test]
+fn a_protocol_without_a_reader_version_does_not_fall_back_to_an_older_one() {
+    let mut table = Table::new();
+    table
+        .commit(&[protocol(&[]), metadata("id")])
+        .commit(&[serde_json::json!({"protocol": {"minWriterVersion": 7}})]);
+    let (engine, reads) = table.engine();
+    let result = replay_log_state(
+        &engine,
+        &table.files(),
+        1,
+        LogStateSelection::ReaderProtocol,
+    );
+    assert!(
+        matches!(result, Err(KernelError::MissingProtocol)),
+        "{result:?}"
+    );
+    assert_eq!(*reads.lock().unwrap(), names(&[1]));
+}
+
+/// Serves a classic-named checkpoint a row group at a time and records each group's projection.
+struct RowGroups {
+    inner: Arc<dyn Engine>,
+    groups: Vec<FileMeta>,
+    is_v2: Option<bool>,
+    projections: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl CheckpointReader for RowGroups {
+    fn row_groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    fn leaf_presence(&self, leaf: &[&str]) -> Option<bool> {
+        assert_eq!(leaf, ["checkpointMetadata", "version"]);
+        self.is_v2
+    }
+
+    fn read_group(
+        &mut self,
+        index: usize,
+        schema: SchemaRef,
+    ) -> KernelResult<Box<dyn KernelResultIterator<Box<dyn EngineData>>>> {
+        let fields = schema.fields().map(|field| field.name().clone()).collect();
+        self.projections.lock().unwrap().push(fields);
+        self.inner
+            .json_handler()
+            .read_json_files(&self.groups[index..=index], schema, None)
+    }
+}
+
+struct RowGroupHandler {
+    inner: Arc<dyn Engine>,
+    groups: Vec<FileMeta>,
+    is_v2: Option<bool>,
+    projections: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl ParquetHandler for RowGroupHandler {
+    fn read_parquet_files(
+        &self,
+        _files: &[FileMeta],
+        _physical_schema: SchemaRef,
+        _predicate: Option<crate::PredicateRef>,
+    ) -> KernelResult<crate::FileDataReadResultIterator> {
+        panic!("replay reads the open checkpoint");
+    }
+
+    fn write_parquet_file(
+        &self,
+        _location: Url,
+        _data: Box<dyn KernelResultIterator<Box<dyn EngineData>>>,
+    ) -> KernelResult<crate::FileSize> {
+        panic!("replay never writes");
+    }
+
+    fn read_parquet_footer(&self, _file: &FileMeta) -> KernelResult<crate::ParquetFooter> {
+        panic!("replay reads the open checkpoint");
+    }
+
+    fn open_checkpoint_replay(
+        &self,
+        _file: &FileMeta,
+        classic: bool,
+    ) -> KernelResult<Option<Box<dyn CheckpointReader>>> {
+        assert!(classic);
+        Ok(Some(Box::new(RowGroups {
+            inner: self.inner.clone(),
+            groups: self.groups.clone(),
+            is_v2: self.is_v2,
+            projections: self.projections.clone(),
+        })))
+    }
+}
+
+const P: &str = "protocol";
+const M: &str = "metaData";
+const C: &str = "checkpointMetadata";
+
+/// The row groups hold a filler action, `protocol`, the V2 marker if any, `metaData` if any, and a
+/// filler action.
+#[rstest]
+#[case::known_v1(Some(false), false, true, false, LogStateSelection::ReaderProtocol, Some(vec![vec![P], vec![P]]))]
+#[case::known_v1_both(Some(false), false, true, false, LogStateSelection::ReaderProtocolAndMetadataId, Some(vec![vec![P, M], vec![P, M], vec![M], vec![M]]))]
+#[case::known_v2(Some(true), true, true, false, LogStateSelection::ReaderProtocol, Some(vec![vec![P, M], vec![P, M], vec![M], vec![M]]))]
+#[case::unknown_v1(None, false, false, false, LogStateSelection::ReaderProtocol, Some(vec![vec![P, M, C], vec![P, M, C], vec![M, C], vec![M, C], vec![M, C]]))]
+#[case::unknown_v2_lacking_metadata(
+    None,
+    true,
+    false,
+    false,
+    LogStateSelection::ReaderProtocol,
+    None
+)]
+#[case::metadata_in_a_commit(None, true, false, true, LogStateSelection::ReaderProtocol, Some(vec![vec![P, C], vec![P, C]]))]
+fn a_row_group_is_projected_to_the_open_questions(
+    #[case] is_v2: Option<bool>,
+    #[case] marker: bool,
+    #[case] checkpoint_metadata: bool,
+    #[case] commit_metadata: bool,
+    #[case] selection: LogStateSelection,
+    #[case] expected: Option<Vec<Vec<&str>>>,
+) {
+    let mut table = Table::new();
+    let marker = match marker {
+        true => serde_json::json!({"checkpointMetadata": {"version": 5}}),
+        false => txn(1),
+    };
+    let groups = [
+        txn(0),
+        protocol(&["v2Checkpoint"]),
+        marker,
+        if checkpoint_metadata {
+            metadata("id")
+        } else {
+            txn(2)
+        },
+        txn(3),
+    ];
+    let groups = groups
+        .iter()
+        .zip(0..)
+        .map(|(line, i): (_, Version)| {
+            let file = table.put(&format!("{i:020}.json"), std::slice::from_ref(line));
+            file.to_file_meta().unwrap()
+        })
+        .collect();
+    let checkpoint = "00000000000000000005.checkpoint.parquet";
+    table.checkpoint = Some(table.put(checkpoint, &[]));
+    let commit = table.put(
+        "00000000000000000006.json",
+        &[if commit_metadata {
+            metadata("later")
+        } else {
+            txn(4)
+        }],
+    );
+    table.commits.push(commit);
+
+    let projections = Arc::new(Mutex::new(vec![]));
+    let inner: Arc<dyn Engine> = Arc::new(SyncEngine::new_with_store(table.store.clone()));
+    let engine =
+        DelegatingEngine::new(inner.clone()).with_parquet_handler(Arc::new(RowGroupHandler {
+            inner,
+            groups,
+            is_v2,
+            projections: projections.clone(),
+        }));
+    let result = replay_log_state(&engine, &table.files(), 6, selection);
+    match expected {
+        Some(expected) => {
+            let state = result.unwrap();
+            assert_eq!(state.reader_protocol.map(|(version, _)| version), Some(5));
+            assert_eq!(*projections.lock().unwrap(), expected);
+        }
+        None => {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.ends_with("checkpoint.parquet is missing metaData"),
+                "{error}"
+            );
+        }
     }
 }
