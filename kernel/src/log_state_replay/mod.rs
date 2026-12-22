@@ -5,8 +5,11 @@
 //! without a full protocol and metadata replay: it reads one file at a time, newest commit first,
 //! and stops as soon as the selection is complete. Of a checkpoint it projects only the leaves
 //! still needed. Of a commit it projects the same few leaves whatever the selection: a
-//! contradictory or damaged action is refused even if it was not asked for, and a V2 checkpoint
-//! below the commit need not hold an action the commit holds.
+//! contradictory or damaged action among the lines read is refused even if it was not asked for,
+//! and a V2 checkpoint below the commit need not hold an action the commit holds.
+//!
+//! Replay reads no further than its answer, within a commit too. It can therefore answer from a
+//! log that a full read refuses, such as one with a contradicting action later in the commit.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -55,29 +58,33 @@ pub struct SelectedLogState {
 
 /// Replays `files` through version `upto` for `selection`.
 ///
-/// Commits after the checkpoint are read newest first, each to its end, until the selection is
-/// complete; then the checkpoint, projecting only the leaves still needed, whose batches are
-/// consumed until it is. A V2 checkpoint must contain the protocol and metadata actions that no
-/// replayed commit holds in its top-level file. Sidecars are never read. JSON files are read
-/// through the engine's [`JsonHandler::read_json_log_files`], a commit at the
-/// length its [`LogFile`] carries, or by the engine's rule for an unknown length.
+/// Commits after the checkpoint are read newest first, a batch at a time, until a batch completes
+/// the selection; no later batch is taken. If no commit completes it, the checkpoint is read,
+/// projecting only the leaves still needed, whose batches are consumed until it is complete. A V2
+/// checkpoint must contain the protocol and metadata actions that no replayed commit holds in its
+/// top-level file. Sidecars are never read. JSON files are read through the engine's
+/// [`JsonHandler::read_json_log_files`], a commit at the length its [`LogFile`] carries, or by the
+/// engine's rule for an unknown length.
 ///
 /// The reader facts are returned as written, not validated, so a caller can apply its own
 /// refusals before kernel's ([`RawReaderProtocol::validate`]); no writer field is read.
 ///
 /// Two actions of one kind in a commit are different when a reader fact or the id differs. The
-/// other fields are not read, and cannot change an answer.
+/// other fields are not read, and cannot change an answer. A difference in them, or in a batch
+/// replay did not take, is for a full read of the log to refuse
+/// ([`LogFileActionReader`](crate::log_file_actions::LogFileActionReader)).
 ///
 /// # Errors
 ///
 /// Returns [`KernelError::MissingProtocol`] or [`KernelError::MissingMetadata`] if the files do
-/// not answer the selection, or if the newest such action in the commits read, selected or not,
-/// lacks its reader version or its id; an error naming the version if a commit read holds two
-/// different actions of one kind; [`KernelError::InvalidCheckpoint`] if a V2 checkpoint lacks a
-/// protocol or metadata action that no replayed commit holds; and the engine's errors.
+/// not answer the selection, or if the newest such action in the batches taken, selected or not,
+/// lacks its reader version or its id; an error naming the version if the batches taken of a commit
+/// hold two different actions of one kind; [`KernelError::InvalidCheckpoint`] if a V2 checkpoint
+/// lacks a protocol or metadata action that no replayed commit holds; and the engine's errors.
 ///
 /// [`JsonHandler::read_json_log_files`]: crate::JsonHandler::read_json_log_files
-// @spec CORE-SRD-DLT-5303, CORE-SRD-DLT-5305, CORE-SRD-DLT-5306, CORE-SRD-DLT-5308
+// @spec CORE-SRD-DLT-5303, CORE-SRD-DLT-5305, CORE-SRD-DLT-5306, CORE-SRD-DLT-5308,
+// CORE-SRD-DLT-5309
 pub fn replay_log_state(
     engine: &dyn Engine,
     files: &LogFileSet,
@@ -103,7 +110,8 @@ pub fn replay_log_state(
 
 impl CompactDiscoveredLog {
     /// Replays selected state, resolving the next location only when replay needs its file.
-    // @spec CORE-SRD-DLT-5303, CORE-SRD-DLT-5305, CORE-SRD-DLT-5306, CORE-SRD-DLT-5308
+    // @spec CORE-SRD-DLT-5303, CORE-SRD-DLT-5305, CORE-SRD-DLT-5306, CORE-SRD-DLT-5308,
+    // CORE-SRD-DLT-5309
     pub fn replay(
         &self,
         engine: &dyn Engine,
@@ -260,7 +268,8 @@ impl Replay {
             .read_parquet_files(&[meta], schema, None)
     }
 
-    /// Reads one commit to its end and takes from it each action no newer commit holds.
+    /// Reads one commit up to the batch that completes the selection, or to its end if none does,
+    /// and takes from what was read each action no newer commit holds.
     fn read(&mut self, engine: &dyn Engine, file: &LogFile) -> KernelResult<()> {
         static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
             let fields = [protocol_field(true), metadata_field()];
@@ -273,6 +282,12 @@ impl Replay {
             let batch = batch?;
             visit_actions(&mut protocols, batch.as_ref())?;
             visit_actions(&mut ids, batch.as_ref())?;
+            // The rest of a commit can hold a file action per file of the table.
+            if (!self.needs_protocol() || protocols.action.is_some())
+                && (!self.needs_id() || ids.action.is_some())
+            {
+                break;
+            }
         }
         if let Some(action) = protocols.action.filter(|_| !self.commits_hold_protocol) {
             let protocol = action.checked()?;

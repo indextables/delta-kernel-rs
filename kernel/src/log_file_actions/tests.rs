@@ -439,6 +439,11 @@ fn missing_file_taken_by_name_is_reported_as_such() {
     serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
     serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 3}})
 )]
+#[case::writer_features(
+    "protocol",
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["appendOnly"]}}),
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["appendOnly", "invariants"]}})
+)]
 fn two_different_actions_of_one_kind_in_a_commit_are_refused(
     #[case] kind: &str,
     #[case] first: serde_json::Value,
@@ -481,6 +486,11 @@ const LINES_BETWEEN: usize = 3_000;
     "protocol",
     serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
     serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 3}})
+)]
+#[case::writer_features(
+    "protocol",
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["appendOnly"]}}),
+    serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 7, "writerFeatures": ["appendOnly", "invariants"]}})
 )]
 fn commit_discovery_refuses_contradictory_actions_across_batches(
     #[case] kind: &str,

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -15,10 +16,11 @@ use crate::table_features::TableFeature;
 use crate::unit_test_utils::resolve_test_table_path;
 use crate::{FileMeta, JsonHandler, ParquetHandler, TableRoot};
 
-/// Records the JSON files read.
+/// Records the JSON files read, and counts the lines of the batches taken from them.
 struct Reads {
     inner: Arc<dyn JsonHandler>,
     reads: Arc<Mutex<Vec<String>>>,
+    lines: Arc<AtomicUsize>,
 }
 
 impl JsonHandler for Reads {
@@ -42,8 +44,15 @@ impl JsonHandler for Reads {
             reads.push(name.to_string());
         }
         drop(reads);
-        self.inner
-            .read_json_files(files, physical_schema, predicate)
+        let lines = self.lines.clone();
+        let batches = self
+            .inner
+            .read_json_files(files, physical_schema, predicate)?;
+        Ok(Box::new(batches.inspect(move |batch| {
+            if let Ok(batch) = batch {
+                lines.fetch_add(batch.len(), Ordering::Relaxed);
+            }
+        })))
     }
 
     fn write_json_file(
@@ -61,6 +70,8 @@ struct Table {
     root: TableRoot,
     checkpoint: Option<LogFile>,
     commits: Vec<LogFile>,
+    /// The lines replay has taken through this table's engines.
+    lines: Arc<AtomicUsize>,
 }
 
 impl Table {
@@ -70,6 +81,7 @@ impl Table {
             root: TableRoot::caller_validated(Url::parse("memory:///t/").unwrap()).unwrap(),
             checkpoint: None,
             commits: vec![],
+            lines: Arc::default(),
         }
     }
 
@@ -95,6 +107,7 @@ impl Table {
         let json = Reads {
             inner: inner.json_handler(),
             reads: reads.clone(),
+            lines: self.lines.clone(),
         };
         (
             DelegatingEngine::new(inner).with_json_handler(Arc::new(json)),
@@ -433,7 +446,8 @@ fn log_supplied_at(kind: &str, version: Version, lines: Vec<serde_json::Value>) 
     v2_log(&[kept], &commits)
 }
 
-// Every selection reads the supplying commit, at the target version or below it.
+// Every selection reads the supplying commit, at the target version or below it. One that asks for
+// the supplied action alone has its answer in the first batch and takes no other.
 // @spec CORE-SRD-DLT-5306
 #[rstest]
 fn two_different_actions_in_a_supplying_commit_are_refused(
@@ -451,12 +465,17 @@ fn two_different_actions_in_a_supplying_commit_are_refused(
     for selection in SELECTIONS {
         let (engine, _) = table.engine();
         let result = replay_log_state(&engine, &table.files(), 7, selection);
-        if in_a_returned_fact {
+        let only_the_kind = match kind {
+            "protocol" => LogStateSelection::ReaderProtocol,
+            _ => LogStateSelection::MetadataId,
+        };
+        let taken = lines_between == 0 || selection != only_the_kind;
+        if in_a_returned_fact && taken {
             let error = result.expect_err("two different actions").to_string();
             let expected = format!("two different {kind} actions at version {version}");
             assert!(error.contains(&expected), "{selection:?}: {error}");
         } else {
-            // Replay does not read the field that differs, and either action gives its answer.
+            // Replay does not read the field or the line that differs.
             result.unwrap();
         }
 
@@ -464,6 +483,109 @@ fn two_different_actions_in_a_supplying_commit_are_refused(
         let (engine, _) = repeated.engine();
         replay_log_state(&engine, &repeated.files(), 7, selection).unwrap();
     }
+}
+
+/// One batch of the engine's JSON reader, and a commit many batches long.
+const BATCH_LINES: usize = 1_024;
+const MANY_LINES: usize = 10_000;
+
+/// A commit of `first`, thousands of other lines and `last`, above one that answers everything.
+fn long_commit(first: &[serde_json::Value], last: &[serde_json::Value]) -> Table {
+    let mut lines = first.to_vec();
+    lines.extend((0..MANY_LINES as u64).map(txn));
+    lines.extend_from_slice(last);
+    let mut table = Table::new();
+    table
+        .commit(&[protocol(&[]), metadata("older")])
+        .commit(&lines);
+    table
+}
+
+// @spec CORE-SRD-DLT-5309
+#[rstest]
+fn a_commit_is_read_no_further_than_the_batch_that_answers(
+    #[values(
+        LogStateSelection::ReaderProtocol,
+        LogStateSelection::MetadataId,
+        LogStateSelection::ReaderProtocolAndMetadataId
+    )]
+    selection: LogStateSelection,
+    #[values(true, false)] contradicted_later: bool,
+) {
+    let facts = [protocol(&["deletionVectors"]), metadata("newest")];
+    let last = match contradicted_later {
+        true => vec![protocol(&["columnMapping"]), metadata("other")],
+        false => vec![],
+    };
+    let table = long_commit(&facts, &last);
+    let (engine, reads) = table.engine();
+    let state = replay_log_state(&engine, &table.files(), 1, selection).unwrap();
+    assert_eq!(table.lines.load(Ordering::Relaxed), BATCH_LINES);
+    assert_eq!(*reads.lock().unwrap(), names(&[1]));
+    if let Some((version, protocol)) = state.reader_protocol {
+        let features = protocol.reader_features.unwrap();
+        assert_eq!(
+            (version, features),
+            (1, vec!["deletionVectors".to_string()])
+        );
+    }
+    if let Some(id) = state.metadata_id {
+        assert_eq!(id, (1, "newest".to_string()));
+    }
+}
+
+// A fact at the end of a commit is newer than the older commit's, and is found there. The first
+// batch holds the other fact, which answers the selection that asks for it alone.
+// @spec CORE-SRD-DLT-5309
+#[rstest]
+#[case::protocol_last(metadata("newest"), protocol(&["deletionVectors"]), LogStateSelection::MetadataId)]
+#[case::metadata_last(protocol(&["deletionVectors"]), metadata("newest"), LogStateSelection::ReaderProtocol)]
+fn a_fact_at_the_end_of_a_commit_is_found(
+    #[case] first: serde_json::Value,
+    #[case] last: serde_json::Value,
+    #[case] answered_first: LogStateSelection,
+) {
+    for selection in SELECTIONS {
+        let table = long_commit(std::slice::from_ref(&first), std::slice::from_ref(&last));
+        let (engine, reads) = table.engine();
+        let state = replay_log_state(&engine, &table.files(), 1, selection).unwrap();
+        assert_eq!(*reads.lock().unwrap(), names(&[1]), "{selection:?}");
+        let version = state.reader_protocol.map(|(version, _)| version);
+        assert_eq!(version, selection.protocol().then_some(1), "{selection:?}");
+        let id = selection.metadata_id().then(|| (1, "newest".to_string()));
+        assert_eq!(state.metadata_id, id, "{selection:?}");
+        let expected = match selection == answered_first {
+            true => BATCH_LINES,
+            false => MANY_LINES + 2,
+        };
+        assert_eq!(
+            table.lines.load(Ordering::Relaxed),
+            expected,
+            "{selection:?}"
+        );
+    }
+}
+
+// A fact a newer commit answered does not count as found in the older one being read.
+// @spec CORE-SRD-DLT-5309
+#[test]
+fn a_fact_still_open_below_a_newer_commit_is_read_to_its_batch() {
+    let mut table = long_commit(&[protocol(&["columnMapping"])], &[metadata("newest")]);
+    table.commit(&[protocol(&["deletionVectors"])]);
+    let (engine, reads) = table.engine();
+    let selection = LogStateSelection::ReaderProtocolAndMetadataId;
+    let state = replay_log_state(&engine, &table.files(), 2, selection).unwrap();
+    assert_eq!(state.reader_protocol.unwrap().0, 2);
+    assert_eq!(state.metadata_id, Some((1, "newest".to_string())));
+    assert_eq!(*reads.lock().unwrap(), names(&[2, 1]));
+    assert_eq!(table.lines.load(Ordering::Relaxed), 1 + MANY_LINES + 2);
+
+    let mut table = long_commit(&[metadata("newest")], &[]);
+    table.commit(&[protocol(&["deletionVectors"])]);
+    let (engine, _) = table.engine();
+    let state = replay_log_state(&engine, &table.files(), 2, selection).unwrap();
+    assert_eq!(state.metadata_id, Some((1, "newest".to_string())));
+    assert_eq!(table.lines.load(Ordering::Relaxed), 1 + BATCH_LINES);
 }
 
 // @spec CORE-SRD-DLT-5308
