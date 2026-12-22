@@ -1125,7 +1125,9 @@ impl PrimitiveType {
     /// Parses recorded Delta partition text as this primitive type.
     ///
     /// Empty text is a typed NULL. A decimal value must be representable exactly at the
-    /// declared precision and scale. Other types use the encoding of [`Self::parse_scalar`].
+    /// declared precision and scale. A timestamp may have whitespace around it and one-digit clock
+    /// fields, as Spark's cast of the text allows. Other types use the encoding of
+    /// [`Self::parse_scalar`].
     ///
     /// # Errors
     ///
@@ -1138,15 +1140,19 @@ impl PrimitiveType {
                 .map(Scalar::Decimal)
                 .ok_or_else(|| self.parse_error(raw)),
             Self::Timestamp | Self::TimestampNtz if !raw.is_empty() => {
-                let separated = match self {
-                    Self::Timestamp => raw.split_once([' ', 'T', 't']),
-                    _ => raw.split_once(' '),
+                let canonical = |text: &str| {
+                    let separated = match self {
+                        Self::Timestamp => text.split_once([' ', 'T', 't']),
+                        _ => text.split_once(' '),
+                    };
+                    separated.is_some_and(|(date, time)| partition_timestamp_parts(date, time))
                 };
-                require!(
-                    separated.is_some_and(|(date, time)| partition_timestamp_parts(date, time)),
-                    self.parse_error(raw)
-                );
-                self.parse_scalar(raw)
+                if canonical(raw) {
+                    return self.parse_scalar(raw);
+                }
+                let text = canonical_partition_timestamp(raw).filter(|text| canonical(text));
+                text.and_then(|text| self.parse_scalar(&text).ok())
+                    .ok_or_else(|| self.parse_error(raw))
             }
             _ => self.parse_scalar(raw),
         }
@@ -1265,6 +1271,56 @@ fn partition_timestamp_parts(date: &str, time: &str) -> bool {
             .chain(&clock[3..5])
             .chain(&clock[6..])
             .all(u8::is_ascii_digit)
+}
+
+/// Rewrites a timestamp that Spark's cast reads, but that is padded or has one-digit clock fields,
+/// with two-digit fields and no padding. Returns `None` for a text that cast gives NULL, or whose
+/// fraction or zone [`PrimitiveType::parse_scalar`] has no form for.
+///
+/// Like that cast, this trims ASCII whitespace and control characters, needs a year of four to six
+/// digits, takes one or two digits per field, and drops the fraction's digits past microseconds.
+fn canonical_partition_timestamp(raw: &str) -> Option<String> {
+    let text = raw.trim_matches(|c: char| c == ' ' || c.is_ascii_control());
+    let separator = text.find([' ', 'T'])?;
+    let (date, time) = (&text[..separator], &text[separator + 1..]);
+    let year = date.strip_prefix(['+', '-']).unwrap_or(date);
+    let year_digits = year.find('-')?;
+    if !(4..=6).contains(&year_digits) || date.len() > "+yyyyyy-mm-dd".len() {
+        return None;
+    }
+
+    let mut fields = time.splitn(3, ':');
+    let (hour, minute, rest) = (fields.next()?, fields.next()?, fields.next()?);
+    let second_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (second, rest) = rest.split_at(second_digits);
+    let field = |digits: &str, end: u8| {
+        ((1..=2).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| digits.parse::<u8>().ok())
+            .flatten()
+            .filter(|value| *value < end)
+    };
+    let (hour, minute, second) = (field(hour, 24)?, field(minute, 60)?, field(second, 60)?);
+
+    let fraction_digits = rest.strip_prefix('.').map_or(0, |digits| {
+        digits.bytes().take_while(u8::is_ascii_digit).count()
+    });
+    let (fraction, zone) = match fraction_digits {
+        0 => ("", rest),
+        digits => (&rest[..1 + digits.min(6)], &rest[1 + digits..]),
+    };
+    let offset = |zone: &[u8]| {
+        matches!(zone, [b'+' | b'-', digits @ ..] if match digits {
+            [a, b, b':', c, d] | [a, b, c, d] => [a, b, c, d].iter().all(|d| d.is_ascii_digit()),
+            _ => false,
+        })
+    };
+    if !(zone.is_empty() || zone == "Z" || offset(zone.as_bytes())) {
+        return None;
+    }
+    let separator = &text[separator..=separator];
+    Some(format!(
+        "{date}{separator}{hour:02}:{minute:02}:{second:02}{fraction}{zone}"
+    ))
 }
 
 /// Returns the unscaled integer when the numeric partition text is exact at the target scale.
@@ -1806,6 +1862,86 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    // Each expected value is what Spark 3.5.9 and 4.2.1 cast the text to, with a UTC session zone.
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001
+    #[rstest]
+    #[case::hour("2024-01-02 3:04:05", "2024-01-02 03:04:05")]
+    #[case::minute("2024-01-02 03:4:05", "2024-01-02 03:04:05")]
+    #[case::second("2024-01-02 03:04:5", "2024-01-02 03:04:05")]
+    #[case::every_field("2024-1-2 3:4:5", "2024-01-02 03:04:05")]
+    #[case::fraction("2024-01-02 3:04:05.25", "2024-01-02 03:04:05.25")]
+    #[case::fraction_past_micros("1969-12-31 3:04:05.1234567", "1969-12-31 03:04:05.123456")]
+    #[case::spaces("  2024-01-02 03:04:05 ", "2024-01-02 03:04:05")]
+    #[case::controls("\t\u{1}2024-01-02 3:04:05\u{7f}\n", "2024-01-02 03:04:05")]
+    #[case::signed_year("+2024-01-02 3:04:05", "2024-01-02 03:04:05")]
+    fn timestamp_partition_reads_short_clock_fields_and_padding(
+        #[case] raw: &str,
+        #[case] canonical: &str,
+    ) -> KernelResult<()> {
+        for dtype in [PrimitiveType::Timestamp, PrimitiveType::TimestampNtz] {
+            assert_eq!(
+                dtype.parse_partition_value(raw)?,
+                dtype.parse_scalar(canonical)?,
+                "{dtype}: {raw:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-001
+    #[rstest]
+    #[case::utc("2024-01-02 3:04:05Z", "2024-01-02T03:04:05Z")]
+    #[case::iso(" 2024-01-02T3:04:05.5Z ", "2024-01-02T03:04:05.5Z")]
+    #[case::offset("2024-01-02 3:04:05+05:30", "2024-01-01T21:34:05Z")]
+    #[case::compact_offset("2024-01-02T3:04:05-0530", "2024-01-02T08:34:05Z")]
+    fn zoned_timestamp_partition_reads_short_clock_fields(
+        #[case] raw: &str,
+        #[case] canonical: &str,
+    ) -> KernelResult<()> {
+        let dtype = PrimitiveType::Timestamp;
+        assert_eq!(
+            dtype.parse_partition_value(raw)?,
+            dtype.parse_scalar(canonical)?
+        );
+        assert!(
+            PrimitiveType::TimestampNtz
+                .parse_partition_value(raw)
+                .is_err(),
+            "a zone is not part of a timestamp without one"
+        );
+        Ok(())
+    }
+
+    // Spark casts each of these to NULL. The error quotes the recorded text.
+    // @spec CORE-DKE-KRN-021, CORE-SRD-PART-004
+    #[rstest]
+    #[case::short_year("24-01-02 3:04:05")]
+    #[case::hour_out_of_range("2024-01-02 24:4:05")]
+    #[case::minute_out_of_range("2024-01-02 3:60:00")]
+    #[case::leap_second("2024-01-02 3:04:60")]
+    #[case::padded_leap_second(" 2024-01-02 03:04:60 ")]
+    #[case::three_digit_hour("2024-01-02 003:04:05")]
+    #[case::three_digit_minute("2024-01-02 3:004:05")]
+    #[case::empty_hour("2024-01-02 :04:05")]
+    #[case::negative_hour("2024-01-02 -3:04:05")]
+    #[case::signed_hour("2024-01-02 +3:04:05")]
+    #[case::inner_space("2024-01-02 3: 04:05")]
+    #[case::two_separators("2024-01-02  3:04:05")]
+    #[case::space_before_fraction("2024-01-02 3:04:05 .5")]
+    #[case::lowercase_separator("2024-01-02t3:04:05Z")]
+    #[case::lowercase_zone("2024-01-02 3:04:05z")]
+    #[case::three_digit_month("2024-001-02 3:04:05")]
+    #[case::no_break_space("\u{a0}2024-01-02 03:04:05")]
+    #[case::only_spaces("   ")]
+    fn timestamp_partition_refuses_what_spark_casts_to_null(#[case] raw: &str) {
+        for dtype in [PrimitiveType::Timestamp, PrimitiveType::TimestampNtz] {
+            match dtype.parse_partition_value(raw) {
+                Err(KernelError::ParseError(text, _)) => assert_eq!(text, raw, "{dtype}"),
+                other => panic!("{dtype}: {raw:?}: {other:?}"),
+            }
+        }
     }
 
     fn expect_fail_parse(raw: &str, prec: u8, scale: u8) {
