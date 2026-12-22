@@ -21,7 +21,7 @@ use url::Url;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_file::{LogFile, LogFileKind, LogFileSet, validate_commit_versions};
 use crate::log_segment_files::{
-    CheckpointHandling, ListingAccumulator, ListingMetadata, LogSegmentFiles,
+    CheckpointHandling, ListingAccumulator, ListingMetadata, LogSegmentFiles, should_process,
 };
 use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::{
@@ -442,7 +442,8 @@ pub struct ListedFrontier {
 
 /// Visits the immediate log keys from the start through exhaustion. The first complete
 /// checkpoint at a version wins ties, and a newer complete checkpoint replaces the base
-/// and any earlier gap. This checks names only. Consumers that replay log actions must
+/// and any earlier gap. An empty (0 byte) checkpoint file is skipped, as in every other listing.
+/// Beyond that this checks names only. Consumers that replay log actions must
 /// still read and validate the selected files.
 ///
 /// Returns [`KernelError::EmptyLog`] when the listing contains no commit or checkpoint name.
@@ -465,6 +466,13 @@ pub fn discover_listed_frontier(
             let Some(path) = parse_shallow_entry(entry, in_delta_log_dir) else {
                 return Ok(());
             };
+            let shown = match &path.location {
+                ListedLocation::Full(metadata) => metadata.location.as_str(),
+                ListedLocation::Relative { .. } => &path.filename,
+            };
+            if !should_process(&path.file_type, path.location.size(), shown) {
+                return Ok(());
+            }
             let version = path.version;
             if group_version != Some(version) {
                 parts.clear();

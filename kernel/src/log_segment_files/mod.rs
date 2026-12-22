@@ -252,7 +252,7 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
     )
 }
 
-fn should_process(file_type: &LogPathFileType, size: u64, location: &str) -> bool {
+pub(crate) fn should_process(file_type: &LogPathFileType, size: u64, location: &str) -> bool {
     if size > 0 {
         return true;
     }

@@ -243,6 +243,54 @@ fn listed_frontier_keeps_the_first_completed_checkpoint_at_the_selected_version(
 }
 
 // @spec CORE-DKE-KRN-020
+#[rstest]
+#[case::classic(&["00000000000000000012.checkpoint.parquet"])]
+#[case::v2(&["00000000000000000012.checkpoint.aee8e15e-65f4-4b1e-8b41-bc976f488119.json"])]
+#[case::one_empty_part(&[
+    "00000000000000000012.checkpoint.0000000001.0000000002.parquet",
+    "00000000000000000012.checkpoint.0000000002.0000000002.parquet",
+])]
+fn listed_frontier_skips_an_empty_checkpoint(#[case] names: &[&str]) {
+    let put_newest = |table: &Table| {
+        let (empty, complete) = names.split_last().unwrap();
+        for name in complete {
+            table.put(name, "part");
+        }
+        table.put(empty, "");
+    };
+
+    // Every commit is present, so the older checkpoint is the base.
+    let table = Table::new();
+    table.checkpoint(9).commits(8..=13);
+    put_newest(&table);
+    let (engine, _) = table.engine();
+    let found = discover_listed_frontier(engine.as_ref(), &table.root).unwrap();
+    assert_eq!(found.checkpoint.map(|file| file.version()), Some(9));
+    assert_eq!(
+        found.state,
+        ListedFrontierState::Contiguous {
+            latest: 13,
+            run_start: Some(8)
+        }
+    );
+
+    // A hole below the empty checkpoint stays a hole.
+    let table = Table::new();
+    table.checkpoint(9).commits([10, 12, 13]);
+    put_newest(&table);
+    let (engine, _) = table.engine();
+    let found = discover_listed_frontier(engine.as_ref(), &table.root).unwrap();
+    assert_eq!(found.checkpoint.map(|file| file.version()), Some(9));
+    assert_eq!(
+        found.state,
+        ListedFrontierState::Gap {
+            missing: 11,
+            next_commit: 12
+        }
+    );
+}
+
+// @spec CORE-DKE-KRN-020
 #[test]
 fn listed_frontier_distinguishes_an_empty_log_from_incomplete_checkpoint_parts() {
     let table = Table::new();
