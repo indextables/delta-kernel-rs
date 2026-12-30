@@ -10,7 +10,7 @@
 //! Every file path is passed to
 //! [`StorageHandler::check_reference`](crate::StorageHandler::check_reference) as it is read.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use url::Url;
 
@@ -292,6 +292,8 @@ impl FileActionBatch {
 pub struct LogFileActionReader {
     root: TableRoot,
     selection: ActionSelection,
+    /// The read schema of a commit, the same for every commit this reader reads.
+    commit_schema: OnceLock<SchemaRef>,
 }
 
 impl LogFileActionReader {
@@ -300,6 +302,7 @@ impl LogFileActionReader {
         Self {
             root: root.clone(),
             selection,
+            commit_schema: OnceLock::new(),
         }
     }
 
@@ -372,7 +375,13 @@ impl LogFileActionReader {
             file.kind() != LogFileKind::Crc,
             KernelError::unsupported("a checksum file holds no actions")
         );
-        let schema = self.read_schema(file);
+        let schema = if is_commit {
+            self.commit_schema
+                .get_or_init(|| self.read_schema(file))
+                .clone()
+        } else {
+            self.read_schema(file)
+        };
         let batches = read_batches(engine, file, schema).map_err(|e| not_found(e, file))?;
         let context = Arc::new(ReadContext {
             root: self.root.clone(),
