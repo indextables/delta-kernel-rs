@@ -242,6 +242,11 @@ impl ProvidesColumnsAndFields for StructArray {
     }
 }
 
+/// The name of a column found at `path`, for messages.
+fn column_name(path: &[&str]) -> ColumnName {
+    ColumnName::new(path.iter().copied())
+}
+
 /// Tracks the state of a column during extraction
 enum ColumnState<'a> {
     /// Parent path used for traversal into nested structs
@@ -250,6 +255,45 @@ enum ColumnState<'a> {
     AwaitingGetter(&'a DataType),
     /// Leaf column with getter successfully extracted
     HasGetter(&'a dyn GetData<'a>),
+}
+
+/// The requested column paths as a tree: a path is its parent's index and its own name, so a
+/// column of the data is found by one name, and no path is built or copied to look it up.
+struct ColumnPaths<'a, 'n> {
+    /// The index of the path `name` under the path with the given index.
+    children: HashMap<(usize, &'n str), usize>,
+    states: Vec<ColumnState<'a>>,
+    /// The index of each requested column, in the requested order.
+    leaves: Vec<usize>,
+}
+
+impl<'a, 'n> ColumnPaths<'a, 'n> {
+    /// The data itself, the parent of its top-level columns.
+    const ROOT: usize = 0;
+
+    fn new(columns: &'n [ColumnName], types: &'a [DataType]) -> Self {
+        let mut paths = Self {
+            children: HashMap::with_capacity(columns.len() * 2),
+            states: Vec::with_capacity(columns.len() * 2),
+            leaves: Vec::with_capacity(columns.len()),
+        };
+        paths.states.push(ColumnState::Parent);
+        for (column, data_type) in columns.iter().zip(types) {
+            let mut at = Self::ROOT;
+            for name in column.path() {
+                let states = &mut paths.states;
+                at = *paths.children.entry((at, name)).or_insert_with(|| {
+                    states.push(ColumnState::Parent);
+                    states.len() - 1
+                });
+            }
+            if at != Self::ROOT {
+                paths.states[at] = ColumnState::AwaitingGetter(data_type);
+            }
+            paths.leaves.push(at);
+        }
+        paths
+    }
 }
 
 impl EngineData for ArrowEngineData {
@@ -273,53 +317,26 @@ impl EngineData for ArrowEngineData {
             .with_backtrace());
         }
 
-        // Build a map tracking the state of each column path:
-        // - Parent: used for traversal into nested structs
-        // - AwaitingGetter: leaf column that needs a getter extracted
-        // - HasGetter: leaf column with getter successfully extracted (set during extraction)
-        //
-        // This is used to guide our depth-first extraction. If the list contains any non-leaf,
-        // duplicate, or missing column references, the extracted column list will be too
-        // short (error out below).
-        let mut column_map = HashMap::with_capacity(leaf_columns.len() * 2);
-
-        for (column, data_type) in leaf_columns.iter().zip(leaf_types.iter()) {
-            column_map.insert(column.clone(), ColumnState::AwaitingGetter(data_type));
-            let mut cur_parent = column.parent();
-            while let Some(parent) = cur_parent {
-                column_map
-                    .entry(parent.clone())
-                    .or_insert(ColumnState::Parent);
-                cur_parent = parent.parent();
-            }
-        }
+        // Resolve every requested path in one pass over the data. If the list contains any
+        // non-leaf or missing column references, their columns have no getter (error out below).
+        let mut paths = ColumnPaths::new(leaf_columns, leaf_types);
         trace!(
-            "Column map for selected columns {leaf_columns:?} has {} entries",
-            column_map.len()
+            "Column paths for selected columns {leaf_columns:?} have {} entries",
+            paths.states.len()
         );
+        Self::extract_columns(&mut vec![], ColumnPaths::ROOT, &mut paths, &self.data)?;
 
-        // Extract all columns, transitioning AwaitingGetter -> HasGetter
-        Self::extract_columns(&mut vec![], &mut column_map, &self.data)?;
-
-        // Extract getters in the requested column order, verifying state transitions
+        // Take the getters in the requested column order
         let mut getters = Vec::with_capacity(leaf_columns.len());
-        for column in leaf_columns {
-            match column_map.get(column.as_ref()) {
-                Some(ColumnState::HasGetter(getter)) => getters.push(*getter),
+        for (column, leaf) in leaf_columns.iter().zip(&paths.leaves) {
+            match paths.states[*leaf] {
+                ColumnState::HasGetter(getter) => getters.push(getter),
                 _ => {
                     return Err(KernelError::MissingColumn(format!(
                         "Column {column} not found in the data"
                     )));
                 }
             }
-        }
-
-        if getters.len() != leaf_columns.len() {
-            return Err(KernelError::MissingColumn(format!(
-                "Visitor expected {} leaf columns, but only {} were found in the data",
-                leaf_columns.len(),
-                getters.len()
-            )));
         }
         visitor.visit(self.len(), &getters)
     }
@@ -427,45 +444,44 @@ impl EngineData for ArrowEngineData {
 
 impl ArrowEngineData {
     fn extract_columns<'a>(
-        path: &mut Vec<String>,
-        column_map: &mut HashMap<ColumnName, ColumnState<'a>>,
+        path: &mut Vec<&'a str>,
+        parent: usize,
+        paths: &mut ColumnPaths<'a, '_>,
         data: &'a dyn ProvidesColumnsAndFields,
     ) -> KernelResult<()> {
         for (column, field) in data.columns().iter().zip(data.fields()) {
-            path.push(field.name().to_string());
+            let name = field.name().as_str();
+            path.push(name);
 
-            // Check if this path is in our column map and mutate state if needed
-            if let Some(state) = column_map.get_mut(path.as_slice()) {
-                match state {
+            // Check if this path was requested and update its state if needed
+            if let Some(&at) = paths.children.get(&(parent, name)) {
+                match paths.states[at] {
                     ColumnState::Parent => {
                         // Parent path - recurse if it's a struct
                         if let Some(struct_array) = column.as_struct_opt() {
-                            trace!(
-                                "Recurse into a struct array for {}",
-                                ColumnName::new(path.iter())
-                            );
-                            Self::extract_columns(path, column_map, struct_array)?;
+                            trace!("Recurse into a struct array for {}", column_name(path));
+                            Self::extract_columns(path, at, paths, struct_array)?;
                         }
                     }
                     ColumnState::AwaitingGetter(data_type) => {
                         // Leaf column - extract and transition to HasGetter
                         let getter = if column.data_type() == &ArrowDataType::Null {
-                            trace!("Pushing a null array for {}", ColumnName::new(path.iter()));
+                            trace!("Pushing a null array for {}", column_name(path));
                             &() as &'a dyn GetData<'a>
                         } else {
                             Self::extract_leaf_column(path, data_type, column)?
                         };
-                        *state = ColumnState::HasGetter(getter);
+                        paths.states[at] = ColumnState::HasGetter(getter);
                     }
                     ColumnState::HasGetter(_) => {
                         return Err(KernelError::internal_error(format!(
                             "Column {} already has a getter - duplicate column?",
-                            ColumnName::new(path.iter())
+                            column_name(path)
                         )));
                     }
                 }
             } else {
-                trace!("Skipping unmasked path {}", ColumnName::new(path.iter()));
+                trace!("Skipping unmasked path {}", column_name(path));
             }
             path.pop();
         }
@@ -510,7 +526,7 @@ impl ArrowEngineData {
     }
 
     fn extract_leaf_column<'a>(
-        path: &[String],
+        path: &[&str],
         data_type: &DataType,
         col: &'a dyn Array,
     ) -> KernelResult<&'a dyn GetData<'a>> {
@@ -542,14 +558,14 @@ impl ArrowEngineData {
         };
         let result: KernelResult<&'a dyn GetData<'a>, _> = match data_type {
             &DataType::BOOLEAN => {
-                trace!("Pushing boolean array for {}", ColumnName::new(path));
+                trace!("Pushing boolean array for {}", column_name(path));
                 col.as_boolean_opt()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("bool")
             }
             &DataType::STRING => {
-                trace!("Pushing string array for {}", ColumnName::new(path));
+                trace!("Pushing string array for {}", column_name(path));
                 col.as_string_opt::<i32>()
                     .map(|a| a as _)
                     .or_else(|| col.as_string_opt::<i64>().map(|a| a as _))
@@ -559,7 +575,7 @@ impl ArrowEngineData {
                     .ok_or("string")
             }
             &DataType::BINARY => {
-                trace!("Pushing binary array for {}", ColumnName::new(path));
+                trace!("Pushing binary array for {}", column_name(path));
                 col.as_binary_opt::<i32>()
                     .map(|a| a as _)
                     .or_else(|| col.as_binary_opt::<i64>().map(|a| a as _))
@@ -568,93 +584,93 @@ impl ArrowEngineData {
                     .ok_or("binary")
             }
             &DataType::BYTE => {
-                trace!("Pushing int8 array for {}", ColumnName::new(path));
+                trace!("Pushing int8 array for {}", column_name(path));
                 col.as_primitive_opt::<Int8Type>()
                     .map(|a| a as _)
                     .ok_or("byte")
             }
             &DataType::SHORT => {
-                trace!("Pushing int16 array for {}", ColumnName::new(path));
+                trace!("Pushing int16 array for {}", column_name(path));
                 col.as_primitive_opt::<Int16Type>()
                     .map(|a| a as _)
                     .ok_or("short")
             }
             &DataType::INTEGER => {
-                trace!("Pushing int32 array for {}", ColumnName::new(path));
+                trace!("Pushing int32 array for {}", column_name(path));
                 col.as_primitive_opt::<Int32Type>()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("int")
             }
             &DataType::LONG => {
-                trace!("Pushing int64 array for {}", ColumnName::new(path));
+                trace!("Pushing int64 array for {}", column_name(path));
                 col.as_primitive_opt::<Int64Type>()
                     .map(|a| a as _)
                     .or_else(|| Self::try_extract_with_ree(col))
                     .ok_or("long")
             }
             &DataType::FLOAT => {
-                trace!("Pushing float array for {}", ColumnName::new(path));
+                trace!("Pushing float array for {}", column_name(path));
                 col.as_primitive_opt::<Float32Type>()
                     .map(|a| a as _)
                     .ok_or("float")
             }
             &DataType::DOUBLE => {
-                trace!("Pushing double array for {}", ColumnName::new(path));
+                trace!("Pushing double array for {}", column_name(path));
                 col.as_primitive_opt::<Float64Type>()
                     .map(|a| a as _)
                     .ok_or("double")
             }
             &DataType::DATE => {
-                trace!("Pushing date array for {}", ColumnName::new(path));
+                trace!("Pushing date array for {}", column_name(path));
                 col.as_primitive_opt::<Date32Type>()
                     .map(|a| a as _)
                     .ok_or("date")
             }
             &DataType::TIMESTAMP | &DataType::TIMESTAMP_NTZ => {
-                trace!("Pushing timestamp array for {}", ColumnName::new(path));
+                trace!("Pushing timestamp array for {}", column_name(path));
                 col.as_primitive_opt::<TimestampMicrosecondType>()
                     .map(|a| a as _)
                     .ok_or("timestamp")
             }
             DataType::Primitive(PrimitiveType::Decimal(_)) => {
-                trace!("Pushing decimal array for {}", ColumnName::new(path));
+                trace!("Pushing decimal array for {}", column_name(path));
                 col.as_primitive_opt::<Decimal128Type>()
                     .map(|a| a as _)
                     .ok_or("decimal")
             }
             DataType::Array(array) if matches!(array.element_type(), DataType::Struct(_)) => {
-                trace!("Pushing struct list for {}", ColumnName::new(path));
+                trace!("Pushing struct list for {}", column_name(path));
                 // A nested visitor sees one row per element and cannot observe a skipped one, so
                 // reject nullable elements up front, where the column can still be named.
                 require!(
                     !array.contains_null(),
                     KernelError::unexpected_column_type(format!(
                         "On {}: array<struct> columns with nullable elements are not visitable",
-                        ColumnName::new(path)
+                        column_name(path)
                     ))
                 );
                 col_as_list_like(is_struct_type).ok_or("array<struct>")
             }
             DataType::Array(_) => {
-                trace!("Pushing list for {}", ColumnName::new(path));
+                trace!("Pushing list for {}", column_name(path));
                 col_as_list_like(is_string_type).ok_or("array<string>")
             }
             DataType::Map(_) => {
-                trace!("Pushing map for {}", ColumnName::new(path));
+                trace!("Pushing map for {}", column_name(path));
                 col_as_map().ok_or("map<string, string>")
             }
             data_type => {
                 return Err(KernelError::UnexpectedColumnType(format!(
                     "On {}: Unsupported type {data_type}",
-                    ColumnName::new(path)
+                    column_name(path)
                 )));
             }
         };
         result.map_err(|type_name| {
             KernelError::UnexpectedColumnType(format!(
                 "Type mismatch on {}: expected {}, got {}",
-                ColumnName::new(path),
+                column_name(path),
                 type_name,
                 col.data_type()
             ))
@@ -690,6 +706,58 @@ mod tests {
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::{assert_result_error_with_message, string_array_to_engine_data};
     use crate::{Engine as _, EngineData as _, KernelResult};
+
+    /// Columns of one name under different parents are told apart, a column may be asked for twice,
+    /// and the getters come in the requested order, not in the data's.
+    #[test]
+    fn test_visit_rows_same_name_under_different_parents() -> KernelResult<()> {
+        static TYPES: [DataType; 5] = [DataType::INTEGER; 5];
+        static NAMES: LazyLock<Vec<ColumnName>> = LazyLock::new(|| {
+            vec![
+                column_name!("b.x"),
+                column_name!("x"),
+                column_name!("a.b.x"),
+                column_name!("a.x"),
+                column_name!("b.x"),
+            ]
+        });
+        struct Named(Vec<i32>);
+        impl RowVisitor for Named {
+            fn selected_column_names_and_types(
+                &self,
+            ) -> (&'static [ColumnName], &'static [DataType]) {
+                (&NAMES, &TYPES)
+            }
+            fn visit<'a>(
+                &mut self,
+                row_count: usize,
+                getters: &[&'a dyn GetData<'a>],
+            ) -> KernelResult<()> {
+                assert_eq!(row_count, 1);
+                for getter in getters {
+                    self.0.push(getter.get(0, "x")?);
+                }
+                Ok(())
+            }
+        }
+        let value = |v: i32| Arc::new(Int32Array::from(vec![v])) as ArrayRef;
+        let x = || Arc::new(ArrowField::new("x", ArrowDataType::Int32, false));
+        let inner = StructArray::from(vec![(x(), value(3))]);
+        let nested = Arc::new(ArrowField::new("b", inner.data_type().clone(), false));
+        let a = StructArray::from(vec![(x(), value(2)), (nested, Arc::new(inner) as ArrayRef)]);
+        let b = StructArray::from(vec![(x(), value(4))]);
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("x", ArrowDataType::Int32, false),
+            ArrowField::new("a", a.data_type().clone(), false),
+            ArrowField::new("b", b.data_type().clone(), false),
+        ]);
+        let batch =
+            RecordBatch::try_new(Arc::new(schema), vec![value(1), Arc::new(a), Arc::new(b)])?;
+        let mut visitor = Named(vec![]);
+        visitor.visit_rows_of(&ArrowEngineData::new(batch))?;
+        assert_eq!(visitor.0, [4, 1, 3, 2, 4]);
+        Ok(())
+    }
 
     #[test]
     fn test_md_extract() -> KernelResult<()> {
