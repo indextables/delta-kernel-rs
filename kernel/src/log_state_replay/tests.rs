@@ -820,3 +820,70 @@ fn a_row_group_is_projected_to_the_open_questions(
         }
     }
 }
+
+/// Leaves out the batches in which no column has a value, as the predicate allows it.
+struct Omitting(Arc<dyn JsonHandler>, Arc<AtomicUsize>);
+
+impl JsonHandler for Omitting {
+    fn parse_json(
+        &self,
+        json_strings: Box<dyn EngineData>,
+        output_schema: SchemaRef,
+    ) -> KernelResult<Box<dyn EngineData>> {
+        self.0.parse_json(json_strings, output_schema)
+    }
+
+    fn read_json_files(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+    ) -> KernelResult<crate::FileDataReadResultIterator> {
+        let present = |name| Predicate::is_not_null(Expression::column([name]));
+        let expected = Predicate::or(present("protocol"), present("metaData"));
+        assert_eq!(predicate.as_deref(), Some(&expected));
+        let omitted = self.1.clone();
+        let batches = self.0.read_json_files(files, physical_schema, None)?;
+        Ok(Box::new(batches.filter(move |batch| {
+            let Ok(batch) = batch else { return true };
+            let held = ["protocol", "metaData"]
+                .iter()
+                .any(|name| batch.top_level_value_count(name) != Some(0));
+            omitted.fetch_add(usize::from(!held), Ordering::Relaxed);
+            held
+        })))
+    }
+
+    fn write_json_file(
+        &self,
+        path: &Url,
+        data: Box<dyn KernelResultIterator<crate::FilteredEngineData> + '_>,
+        overwrite: bool,
+    ) -> KernelResult<crate::FileSize> {
+        self.0.write_json_file(path, data, overwrite)
+    }
+}
+
+/// A commit is read with a predicate for its two actions, and an engine that omits the rest of its
+/// rows answers as one that returns them.
+#[test]
+fn an_engine_may_omit_the_rows_replay_does_not_ask_for() {
+    let add = serde_json::json!({"add": {"path": "a.parquet"}});
+    let mut table = Table::new();
+    table
+        .commit(&[protocol(&["columnMapping"]), metadata("id-0")])
+        .commit(&[add.clone()])
+        .commit(&[metadata("id-2"), add.clone()])
+        .commit(&[add]);
+    let selection = LogStateSelection::ReaderProtocolAndMetadataId;
+    let (whole, _) = table.engine();
+    let expected = replay_log_state(&whole, &table.files(), 3, selection).unwrap();
+    let inner = Arc::new(SyncEngine::new_with_store(table.store.clone()));
+    let omitted = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(Omitting(inner.json_handler(), omitted.clone()));
+    let engine = DelegatingEngine::new(inner).with_json_handler(handler);
+    let found = replay_log_state(&engine, &table.files(), 3, selection).unwrap();
+    assert_eq!(found, expected);
+    assert_eq!(found.metadata_id, Some((2, "id-2".to_string())));
+    assert_eq!(omitted.load(Ordering::Relaxed), 2);
+}

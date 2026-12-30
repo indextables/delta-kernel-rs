@@ -12,10 +12,11 @@
 //! log that a full read refuses, such as one with a contradicting action later in the commit.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::actions::{METADATA_NAME, PROTOCOL_NAME, RawReaderProtocol};
 use crate::engine_data::{GetData, RowVisitor as _, TypedGetData as _};
+use crate::expressions::{Expression, Predicate, PredicateRef};
 use crate::log_discovery::CompactDiscoveredLog;
 use crate::log_file::{LogFile, LogFileKind, LogFileSet};
 use crate::log_file_actions::DistinctAction;
@@ -251,12 +252,13 @@ impl Replay {
         engine: &dyn Engine,
         file: &LogFile,
         schema: SchemaRef,
+        predicate: Option<PredicateRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<Box<dyn EngineData>>>> {
         if file.location().path().ends_with(".json") {
             return engine.json_handler().read_json_log_files(
                 std::slice::from_ref(file),
                 schema,
-                None,
+                predicate,
             );
         }
         let meta = match file.to_file_meta() {
@@ -265,7 +267,7 @@ impl Replay {
         };
         engine
             .parquet_handler()
-            .read_parquet_files(&[meta], schema, None)
+            .read_parquet_files(&[meta], schema, predicate)
     }
 
     /// Reads one commit up to the batch that completes the selection, or to its end if none does,
@@ -273,12 +275,20 @@ impl Replay {
     fn read(&mut self, engine: &dyn Engine, file: &LogFile) -> KernelResult<()> {
         static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
             let fields = [protocol_field(true), metadata_field()];
-            std::sync::Arc::new(StructType::new_unchecked(fields))
+            Arc::new(StructType::new_unchecked(fields))
+        });
+        // The rows that hold neither action, which are most of a commit, change no answer.
+        static PRESENT: LazyLock<PredicateRef> = LazyLock::new(|| {
+            let present = |name| Predicate::is_not_null(Expression::column([name]));
+            Arc::new(Predicate::or(
+                present(PROTOCOL_NAME),
+                present(METADATA_NAME),
+            ))
         });
         let version = file.version();
         let mut protocols = reader_protocols(version);
         let mut ids = metadata_ids(version);
-        for batch in self.batches(engine, file, SCHEMA.clone())? {
+        for batch in self.batches(engine, file, SCHEMA.clone(), Some(PRESENT.clone()))? {
             let batch = batch?;
             visit_actions(&mut protocols, batch.as_ref())?;
             visit_actions(&mut ids, batch.as_ref())?;
@@ -349,7 +359,7 @@ impl Replay {
             let projection = checks.projection(self);
             let batches = match parquet {
                 Some(meta) => handler.read_parquet_files(&[meta], projection.clone(), None)?,
-                None => self.batches(engine, file, projection.clone())?,
+                None => self.batches(engine, file, projection.clone(), None)?,
             };
             for batch in batches {
                 checks.visit(self, file, batch?.as_ref(), &projection)?;
