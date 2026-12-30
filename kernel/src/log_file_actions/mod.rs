@@ -606,6 +606,7 @@ fn project(schema: &StructType, names: &[&str], stats: bool) -> StructType {
 /// The leaves of the file-action read schema, in getter order, and the index of each named leaf.
 struct FileActionLeaves {
     leaves: ColumnNamesAndTypes,
+    indices: OnceLock<Indices>,
 }
 
 impl FileActionLeaves {
@@ -626,6 +627,7 @@ impl FileActionLeaves {
             .collect::<Vec<_>>();
         Self {
             leaves: (names, types).into(),
+            indices: OnceLock::new(),
         }
     }
 
@@ -653,12 +655,16 @@ struct ActionIndices {
     clustering_provider: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
 struct Indices {
     add: ActionIndices,
     remove: ActionIndices,
 }
 
 fn indices(leaves: &FileActionLeaves) -> KernelResult<Indices> {
+    if let Some(found) = leaves.indices.get() {
+        return Ok(*found);
+    }
     let find = |action: &str, field: &str| {
         leaves.index(&[action, field]).ok_or_else(|| {
             KernelError::internal_error(format!("file action leaf {action}.{field} missing"))
@@ -678,10 +684,11 @@ fn indices(leaves: &FileActionLeaves) -> KernelResult<Indices> {
             clustering_provider: find(name, "clusteringProvider").ok(),
         })
     };
-    Ok(Indices {
+    let found = Indices {
         add: action(ADD_NAME)?,
         remove: action(REMOVE_NAME)?,
-    })
+    };
+    Ok(*leaves.indices.get_or_init(|| found))
 }
 
 fn leaves_for(stats: bool) -> &'static FileActionLeaves {
