@@ -209,12 +209,27 @@ pub enum LogFileNameKind {
     CompactionWithInvalidEndVersion,
 }
 
+/// The version of a published commit's file name, `None` for any other name.
+fn commit_name_version(filename: &str) -> Option<Version> {
+    let digits = filename.strip_suffix(".json")?.as_bytes();
+    if digits.len() != VERSION_LEN {
+        return None;
+    }
+    digits.iter().try_fold(0, |version: Version, byte| {
+        let digit = byte.checked_sub(b'0').filter(|digit| *digit <= 9)?;
+        version.checked_mul(10)?.checked_add(digit.into())
+    })
+}
+
 /// Classifies a bare file name directly in `_delta_log` without I/O or allocation.
 ///
 /// Returns the first version in the name and the file's role. Unknown names and names
 /// from subdirectories return `None`. Classification describes the name alone. It
 /// does not establish that a checkpoint is complete or the file can be replayed.
 pub fn classify_log_file_name(filename: &str) -> Option<(Version, LogFileNameKind)> {
+    if let Some(version) = commit_name_version(filename) {
+        return Some((version, LogFileNameKind::Commit));
+    }
     if filename.contains('/') || filename.chars().any(char::is_control) {
         return None;
     }
@@ -249,64 +264,62 @@ pub(crate) fn classify_log_name(
     in_delta_log_dir: bool,
     in_staged_commits_dir: bool,
 ) -> Option<(Version, &str, LogPathFileType)> {
+    // Most entries of a log are published commits, whose names have one form.
+    if in_delta_log_dir && let Some(version) = commit_name_version(filename) {
+        return Some((version, "json", LogPathFileType::Commit));
+    }
     let mut split = filename.split('.');
     let version = parse_numeric_path_part(split.next()?, VERSION_LEN)?;
     let extension = split.clone().next_back()?;
-    // Published commits have one suffix component. Most log entries can
-    // take this path without collecting the other checkpoint name forms.
-    let file_type = if in_delta_log_dir && split.clone().eq(["json"]) {
-        LogPathFileType::Commit
-    } else {
-        match (
-            split.next(),
-            split.next(),
-            split.next(),
-            split.next(),
-            split.next(),
-        ) {
-            (Some(uuid), Some("json"), None, None, None) if in_staged_commits_dir => {
-                // staged commits like _delta_log/_staged_commits/00000000000000000000.{uuid}.json
-                if uuid.len() == UUID_PART_LEN {
-                    LogPathFileType::StagedCommit
-                } else {
-                    LogPathFileType::Unknown
-                }
+    let file_type = match (
+        split.next(),
+        split.next(),
+        split.next(),
+        split.next(),
+        split.next(),
+    ) {
+        (Some(uuid), Some("json"), None, None, None) if in_staged_commits_dir => {
+            // staged commits like _delta_log/_staged_commits/00000000000000000000.{uuid}.json
+            if uuid.len() == UUID_PART_LEN {
+                LogPathFileType::StagedCommit
+            } else {
+                LogPathFileType::Unknown
             }
-            (Some("crc"), None, None, None, None) if in_delta_log_dir => LogPathFileType::Crc,
-            (Some("checkpoint"), Some("parquet"), None, None, None) if in_delta_log_dir => {
-                LogPathFileType::ClassicCheckpoint
-            }
-            (Some("checkpoint"), Some(uuid), Some("json" | "parquet"), None, None)
-                if in_delta_log_dir =>
-            {
-                if uuid.len() != UUID_PART_LEN {
-                    return None;
-                }
-                LogPathFileType::UuidCheckpoint
-            }
-            (Some(hi), Some("compacted"), Some("json"), None, None) if in_delta_log_dir => {
-                let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
-                LogPathFileType::CompactedCommit { hi }
-            }
-            (Some("checkpoint"), Some(part_num), Some(num_parts), Some("parquet"), None)
-                if in_delta_log_dir =>
-            {
-                let part_num = parse_numeric_path_part(part_num, MULTIPART_PART_LEN)?;
-                let num_parts = parse_numeric_path_part(num_parts, MULTIPART_PART_LEN)?;
-
-                // A valid part_num must be in the range [1, num_parts]
-                if !(0 < part_num && part_num <= num_parts) {
-                    return None;
-                }
-                LogPathFileType::MultiPartCheckpoint {
-                    part_num,
-                    num_parts,
-                }
-            }
-
-            // Unrecognized log paths are allowed, so long as they have a valid version.
-            _ => LogPathFileType::Unknown,
         }
+        (Some("crc"), None, None, None, None) if in_delta_log_dir => LogPathFileType::Crc,
+        (Some("checkpoint"), Some("parquet"), None, None, None) if in_delta_log_dir => {
+            LogPathFileType::ClassicCheckpoint
+        }
+        (Some("checkpoint"), Some(uuid), Some("json" | "parquet"), None, None)
+            if in_delta_log_dir =>
+        {
+            if uuid.len() != UUID_PART_LEN {
+                return None;
+            }
+            LogPathFileType::UuidCheckpoint
+        }
+        (Some(hi), Some("compacted"), Some("json"), None, None) if in_delta_log_dir => {
+            let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
+            LogPathFileType::CompactedCommit { hi }
+        }
+        (Some("checkpoint"), Some(part_num), Some(num_parts), Some("parquet"), None)
+            if in_delta_log_dir =>
+        {
+            let part_num = parse_numeric_path_part(part_num, MULTIPART_PART_LEN)?;
+            let num_parts = parse_numeric_path_part(num_parts, MULTIPART_PART_LEN)?;
+
+            // A valid part_num must be in the range [1, num_parts]
+            if !(0 < part_num && part_num <= num_parts) {
+                return None;
+            }
+            LogPathFileType::MultiPartCheckpoint {
+                part_num,
+                num_parts,
+            }
+        }
+
+        // Unrecognized log paths are allowed, so long as they have a valid version.
+        _ => LogPathFileType::Unknown,
     };
     Some((version, extension, file_type))
 }
@@ -1165,5 +1178,36 @@ pub(crate) mod tests {
             .join(&filename)
             .unwrap();
         assert_eq!(url, expected);
+    }
+
+    #[test]
+    fn commit_names_have_one_form() {
+        for (name, version) in [
+            ("00000000000000000000.json", Some(0)),
+            ("00000000000000000042.json", Some(42)),
+            ("18446744073709551615.json", Some(u64::MAX)),
+            // past the largest version, whose first digits still fit
+            ("18446744073709551616.json", None),
+            ("99999999999999999999.json", None),
+            // a byte on either side of the digits, and a character of more than one byte
+            ("0000000000000000000/.json", None),
+            ("0000000000000000000:.json", None),
+            ("+0000000000000000001.json", None),
+            ("000000000000000000é.json", None),
+            ("0000000000000000001.json", None),
+            ("000000000000000000001.json", None),
+            ("00000000000000000001.JSON", None),
+            ("00000000000000000001.json ", None),
+            ("00000000000000000001", None),
+            ("00000000000000000001.crc", None),
+            ("", None),
+        ] {
+            assert_eq!(commit_name_version(name), version, "{name}");
+            let commit = matches!(
+                classify_log_file_name(name),
+                Some((_, LogFileNameKind::Commit))
+            );
+            assert_eq!(commit, version.is_some(), "{name}");
+        }
     }
 }
