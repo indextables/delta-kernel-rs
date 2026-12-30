@@ -935,3 +935,21 @@ fn projected_checkpoint_names_refuse_bad_utf8_in_an_ignored_field() {
     let names = CheckpointNames::read_projected(&table.root, engine.as_ref(), 5).unwrap();
     assert!(names.is_none());
 }
+
+/// The location of a commit is the one a join of its name gives, whatever the log's location holds.
+#[rstest]
+#[case("memory:///_delta_log/")]
+#[case("file:///tmp/a%20b/%25/_delta_log/")]
+#[case("s3://bucket/a//b/_delta_log/")]
+#[case("s3://bucket//_delta_log/")]
+#[case("abfss://c@a.dfs.core.windows.net/t%C3%A9/_delta_log/")]
+#[case("https://h:8443/t/_delta_log/?sig=a%2Fb")]
+#[case("https://h/t/_delta_log/#part")]
+#[case("https://h/t/_delta_log")]
+fn commit_url_is_the_joined_name(#[case] root: &str) {
+    let root = Url::parse(root).unwrap();
+    for version in [0, 7, 1_234_567_890, Version::MAX] {
+        let joined = root.join(&format!("{version:020}.json")).unwrap();
+        assert_eq!(commit_url(&root, version).unwrap(), joined);
+    }
+}

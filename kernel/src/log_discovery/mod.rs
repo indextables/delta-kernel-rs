@@ -1244,7 +1244,28 @@ fn listing_end(log_root: &Url, end: Option<Version>) -> KernelResult<Url> {
 }
 
 fn commit_url(log_root: &Url, version: Version) -> KernelResult<Url> {
-    Ok(log_root.join(&format!("{version:020}.json"))?)
+    let mut name = *b"00000000000000000000.json";
+    let mut rest = version;
+    for digit in name[..VERSION_LEN].iter_mut().rev() {
+        *digit += (rest % 10) as u8;
+        rest /= 10;
+    }
+    let name = std::str::from_utf8(&name).map_err(KernelError::generic_err)?;
+    // Joining parses the whole location again. A directory's URL takes the name as it is.
+    if log_root.path().ends_with('/') && log_root.query().is_none() && log_root.fragment().is_none()
+    {
+        let mut url = log_root.clone();
+        let named = url
+            .path_segments_mut()
+            .map(|mut segments| {
+                segments.pop_if_empty().push(name);
+            })
+            .is_ok();
+        if named {
+            return Ok(url);
+        }
+    }
+    Ok(log_root.join(name)?)
 }
 
 fn parts_version(parts: &[LogFile]) -> Option<Version> {
