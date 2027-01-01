@@ -36,19 +36,19 @@ use crate::{
     DataType, Engine, EngineData, FileMeta, KernelResult, KernelResultIterator, Result, Version,
 };
 
-#[cfg(feature = "internal-api")]
+#[cfg(any(feature = "internal-api", feature = "create-table"))]
 pub mod builder;
-#[cfg(not(feature = "internal-api"))]
+#[cfg(not(any(feature = "internal-api", feature = "create-table")))]
 pub(crate) mod builder;
 
-#[cfg(feature = "internal-api")]
+#[cfg(any(feature = "internal-api", feature = "create-table"))]
 pub mod create_table;
-#[cfg(not(feature = "internal-api"))]
+#[cfg(not(any(feature = "internal-api", feature = "create-table")))]
 pub(crate) mod create_table;
 
-#[cfg(feature = "internal-api")]
+#[cfg(any(feature = "internal-api", feature = "create-table"))]
 pub mod data_layout;
-#[cfg(not(feature = "internal-api"))]
+#[cfg(not(any(feature = "internal-api", feature = "create-table")))]
 pub(crate) mod data_layout;
 
 use builder::TransactionBuilderState;

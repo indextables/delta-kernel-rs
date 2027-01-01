@@ -1,7 +1,9 @@
-//! Create table transaction types and entry point (internal API).
+//! Create table transaction types and entry points.
 //!
-//! This module defines the [`CreateTableTransaction`] type alias and the [`create_table`]
-//! entry point function. The builder logic lives in
+//! Public with the `create-table` feature, or with `internal-api`.
+//!
+//! This module defines the [`CreateTableTransaction`] type alias and the [`create_table`] and
+//! [`create_table_for_root`] entry point functions. The builder logic lives in
 //! [`builder::create_table`](super::builder::create_table).
 //!
 //! # Example
@@ -34,6 +36,7 @@
 // Re-export the builder so callers can still access it from this module path.
 pub use super::builder::create_table::CreateTableTransactionBuilder;
 use crate::schema::SchemaRef;
+use crate::table_root::{TableLocation, TableRoot};
 use crate::transaction::{CreateTable, Imperative, Transaction};
 
 /// A type alias for create-table transactions.
@@ -150,4 +153,23 @@ pub fn create_table(
     data_change: bool,
 ) -> CreateTableTransactionBuilder {
     CreateTableTransactionBuilder::new(path, schema, engine_info, data_change)
+}
+
+/// Creates a builder for creating a new Delta table at a resolved [`TableRoot`].
+///
+/// As [`create_table`], for a root its caller has validated: nothing is read from the local
+/// filesystem, so the table's directory does not have to exist.
+pub fn create_table_for_root(
+    root: TableRoot,
+    schema: SchemaRef,
+    engine_info: impl Into<String>,
+    data_change: bool,
+) -> CreateTableTransactionBuilder {
+    let location = TableLocation::Root(root);
+    CreateTableTransactionBuilder::new_for_location(
+        location,
+        schema,
+        engine_info.into(),
+        data_change,
+    )
 }

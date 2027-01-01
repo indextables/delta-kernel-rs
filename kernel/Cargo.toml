@@ -99,6 +99,9 @@ optional = true
 default = []
 # internal-api will make everything marked #[internal_api] public.
 internal-api = []
+# create-table makes the create-table transaction public, with the transaction builder and data
+# layout modules it needs, without the rest of the internal API.
+create-table = []
 # prettyprint enables Arrow pretty-print helpers (test/example oriented).
 prettyprint = ["arrow_59?/prettyprint", "arrow_60?/prettyprint"]
 # test-utils exposes test-only constructors for downstream crate tests
@@ -189,6 +192,11 @@ harness = false
 # binary is expensive (every binary re-links Arrow, Parquet, and the default
 # engine), so all integration tests share one binary whose entry point is
 # `tests/integration/main.rs` and whose topics live as submodules.
+[[test]]
+name = "create_table_api"
+path = "tests/create_table_api.rs"
+required-features = ["create-table", "default-engine-base"]
+
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"

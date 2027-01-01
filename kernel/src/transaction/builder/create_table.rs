@@ -48,10 +48,11 @@ use crate::table_properties::{
     strip_table_feature_signal_prefix, validate_log_and_deleted_file_retention,
     validate_property_values_for_create,
 };
+use crate::table_root::TableLocation;
 use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
-use crate::utils::{current_time_ms, try_parse_uri};
+use crate::utils::current_time_ms;
 use crate::{Engine, KernelError, KernelResult, Result, StorageHandler};
 
 /// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
@@ -856,7 +857,7 @@ pub type CreateTableTransactionBuilder<MODE = Imperative> = TransactionBuilder<C
 /// Opaque state collected by create-table-specific builder setters.
 #[doc(hidden)]
 pub struct CreateTableBuilderState {
-    path: String,
+    location: TableLocation,
     schema: SchemaRef,
     /// One entry per `with_table_properties` call, in call order.
     table_properties: Vec<Vec<(String, String)>>,
@@ -875,10 +876,20 @@ impl TransactionBuilder<CreateTable> {
         engine_info: impl Into<String>,
         data_change: bool,
     ) -> Self {
+        let location = TableLocation::Uri(path.as_ref().to_string());
+        Self::new_for_location(location, schema, engine_info.into(), data_change)
+    }
+
+    pub(crate) fn new_for_location(
+        location: TableLocation,
+        schema: SchemaRef,
+        engine_info: String,
+        data_change: bool,
+    ) -> Self {
         Self {
-            common_state: TransactionBuilderState::new(engine_info.into(), data_change),
+            common_state: TransactionBuilderState::new(engine_info, data_change),
             local_state: CreateTableBuilderState {
-                path: path.as_ref().to_string(),
+                location,
                 schema,
                 table_properties: Vec::new(),
                 data_layout: DataLayout::None,
@@ -924,8 +935,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// ```
     ///
     /// [`build()`]: CreateTableTransactionBuilder::build
-    #[internal_api]
-    pub(crate) fn with_table_properties<I, K, V>(mut self, properties: I) -> Self
+    pub fn with_table_properties<I, K, V>(mut self, properties: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -979,8 +989,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// # Ok(())
     /// # }
     /// ```
-    #[internal_api]
-    pub(crate) fn with_data_layout(mut self, layout: DataLayout) -> Self {
+    pub fn with_data_layout(mut self, layout: DataLayout) -> Self {
         self.local_state.data_layout = layout;
         self
     }
@@ -1026,8 +1035,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// - The value of `delta.parquet.compression.codec` is not a recognized codec
     /// - Connector commit information does not contain exactly one row
     /// - An application transaction identifier occurs more than once
-    #[internal_api]
-    pub(crate) fn build(
+    pub fn build(
         self,
         engine: &dyn Engine,
         committer: Box<dyn Committer>,
@@ -1035,12 +1043,13 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         self.common_state.validate()?;
 
         // Validate path
-        let table_url = try_parse_uri(&self.local_state.path)?;
+        let table_url = self.local_state.location.resolve()?;
 
         // Check if table already exists by looking for _delta_log directory
         let delta_log_url = table_url.join("_delta_log/").map_err(KernelError::from)?;
         let storage = engine.storage_handler();
-        ensure_table_does_not_exist(storage.as_ref(), &delta_log_url, &self.local_state.path)?;
+        let location = self.local_state.location.as_str();
+        ensure_table_does_not_exist(storage.as_ref(), &delta_log_url, location)?;
 
         // Validate and transform table properties
         // - Extracts and validates feature signals
@@ -1261,7 +1270,7 @@ mod tests {
             true,
         );
 
-        assert_eq!(builder.local_state.path, "/path/to/table");
+        assert_eq!(builder.local_state.location.as_str(), "/path/to/table");
         assert_eq!(builder.common_state.engine_info, "TestApp/1.0");
         assert!(builder.local_state.table_properties.is_empty());
     }
@@ -1444,7 +1453,10 @@ mod tests {
             true,
         );
 
-        assert_eq!(builder.local_state.path, "/path/to/table/nested");
+        assert_eq!(
+            builder.local_state.location.as_str(),
+            "/path/to/table/nested"
+        );
     }
 
     #[test]
